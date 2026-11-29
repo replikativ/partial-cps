@@ -43,3 +43,10 @@
                   (catch Exception _ (await operation))
                   (finally (await operation)))]
     (is (< (compile-fixture (concat (repeat 24 region) [:done])) 140))))
+
+(deftest wide-continuation-captures-one-frame
+  (let [locals (mapv #(symbol (str "value" %)) (range 260))
+        body [(list 'let [locals '(vec (range 260))
+                          'resumed '(await operation)]
+                    (into ['resumed] locals))]]
+    (is (< (compile-fixture body) 140))))

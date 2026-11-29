@@ -210,10 +210,12 @@
   (vreset! (::has-helpers? ctx) true)
   (with-meta (list* 'fn* params body) {::helper true}))
 
+(def ^:private inline-continuation-depth 2)
+
 (defn- emit-siblings
-  "Lift marked function bodies in postorder. Each original function site
-  binds just an adapter with its live inputs. Loop and binding recursion
-  goes through the original local target, passed as an ordinary input."
+  "Split the generated functions at a fixed depth. Each sibling factory
+  closes over the live inputs and returns the actual continuation. Recursive
+  adapters keep their local letfn target."
   [{:keys [env r e]} entry]
   (let [siblings (volatile! [])
         pending (volatile! [])
@@ -275,22 +277,32 @@
                 (if name (list* head name arities) (cons head arities))))
             (queue-helper [scope [_ params & body] group]
               (let [adapter (volatile! nil)]
-                (vswap! pending conj {:scope scope :params params :body body :group group :adapter adapter})
+                (vswap! pending conj {:scope scope :params params :body body :group group :adapter adapter
+                                      :inline? (< (:depth scope) inline-continuation-depth)})
                 (defer #(deref adapter))))
-            (visit-helper [{:keys [scope params body] :as block}]
+            (visit-helper [{:keys [scope params body inline?] :as block}]
               (let [reads (volatile! #{})
-                    scope (bind (assoc scope :reads reads :candidates (:locals scope)) params)]
+                    depth (if inline? (inc (:depth scope)) 1)
+                    scope (bind (assoc scope :reads reads :candidates (:locals scope) :depth depth) params)]
                 (assoc block :reads reads :body (emit-body scope body))))
-            (emit-helper [{:keys [scope params body reads group adapter]}]
+            (emit-helper [{:keys [scope params body reads group adapter inline?]}]
               (let [captures (mapv (:locals scope) (sort @reads))
-                    target (gensym "step")
-                    wide? (> (+ (count captures) (count params)) 20)
+                    body (mapv finish body)
+                    recursive? (some? group)
+                    parameters (if recursive? params [])
+                    wide? (> (+ (count captures) (count parameters)) 20)]
+                (doseq [sym captures] (read-local scope sym))
+                (if (and inline? (not wide?))
+                  (vreset! adapter (list* 'fn* params body))
+                  (vreset! adapter (emit-factory captures params body group parameters wide?)))))
+            (emit-factory [captures params body group parameters wide?]
+              (let [target (gensym "step")
                     frame (when wide? (gensym "frame"))
                     ;; Recursive targets are only available inside letfn. Pack the
                     ;; remaining captures before constructing its recursive closures.
                     group-refs (when wide? (filter (:names group #{}) captures))
                     closed (when wide? (into [] (remove (:names group #{})) captures))
-                    forwarded (if wide? (into (vec group-refs) params) (into captures params))
+                    forwarded (if wide? (into (vec group-refs) parameters) (into captures parameters))
                     argv (when (and wide? (>= (count forwarded) 20)) (gensym "argv"))
                     ;; Primitive hints on JVM function arguments select a specialized
                     ;; IFn interface. Keep the hints on locals inside the helper.
@@ -306,18 +318,19 @@
                                      (when argv (unpack argv inputs))
                                      hinted)
                     body (if (seq bindings) [(list* 'let* (vec bindings) body)] body)
+                    ;; A wide continuation closes over its frame, even when
+                    ;; the live locals exceed the JVM constructor slot limit.
+                    body (if group body [(list* 'fn* params body)])
                     args (if wide? (into [frame] (if argv [argv] inputs)) inputs)
-                    call (if wide?
+                    call (cond
+                           (and wide? group)
                            (list* target frame (if argv [forwarded] forwarded))
-                           (list* target forwarded))
-                    callback (list 'fn* params call)]
-                (doseq [sym captures] (read-local scope sym))
-                (vswap! siblings conj target (list* 'fn* args (mapv finish body)))
-                (vreset! adapter
-                         (cond
-                           (not wide?) callback
-                           group (do (vswap! (:frames group) conj frame closed) callback)
-                           :else (list 'let* [frame closed] callback)))))
+                           wide? (list target closed)
+                           :else (list* target forwarded))]
+                (vswap! siblings conj target (list* 'fn* args body))
+                (when (and group wide?)
+                  (vswap! (:frames group) conj frame closed))
+                (if group (list 'fn* params call) call)))
             (emit-letfn [scope [head bindings & body]]
               (let [pairs (partition 2 bindings)
                     names (mapv first pairs)
@@ -418,7 +431,7 @@
                                   (not (some #(get (meta sym) %) [:unsynchronized-mutable :volatile-mutable]))))
                            (keys env)))
             locals (into {r r e e} (map (juxt identity identity)) syms)
-            entry (emit {:env env :locals locals} entry)
+            entry (emit {:env env :locals locals :depth 0} entry)
             ;; Stop traversal at a helper boundary and visit its body from a
             ;; worklist. Reverse discovery order gives child adapters first.
             blocks (loop [blocks []]
@@ -428,7 +441,10 @@
                        blocks))]
         (doseq [block (rseq blocks)]
           (emit-helper block))
-        (list 'let* @siblings (finish entry))))))
+        (let [entry (finish entry)]
+          (if (seq @siblings)
+            (list 'let* @siblings entry)
+            entry))))))
 
 (defn resolve-sequentially [ctx coll then]
   (let [[syncs [asn & others]] (split-with #(not (has-breakpoints? % ctx)) coll)]
@@ -619,6 +635,38 @@
                       (resolve env macro-sym))
                     form env (rest form))))))
 
+(defn- macro-operator? [env head]
+  (when (symbol? head)
+    (if (:js-globals env)
+      (:macro (resolve-macro-var-cljs env head))
+      (:macro (meta (resolve env head))))))
+
+(defn- special-operator? [head]
+  (or (special-symbol? head) (#{'let 'letfn 'loop 'fn} head)))
+
+(defn- binding-operator? [head]
+  (when (symbol? head)
+    (let [n (namespace head)]
+      (case (name head)
+        "binding" (contains? #{nil "clojure.core" "cljs.core"} n)
+        "with-redefs" (contains? #{nil "cljs.core"} n)
+        false))))
+
+(defn- initializer-form [{:keys [env breakpoints]} form]
+  (let [head (when (seq? form) (first form))]
+    (if (and (not (binding-operator? head))
+             (not (contains? breakpoints (var-name env head)))
+             (macro-operator? env head))
+      (recur {:env env :breakpoints breakpoints} (first (expand-macro form env)))
+      form)))
+
+(defn- direct-invocation? [{:keys [env breakpoints]} form]
+  (and (seq? form)
+       (let [head (first form)]
+         (and (not (special-operator? head))
+              (not (binding-operator? head))
+              (not (contains? breakpoints (var-name env head)))))))
+
 (defn invert-impl
   "Internal implementation of invert. Assumes expansion-map is already in ctx."
   [{:keys [r             ; symbol of continuation function (resolve)
@@ -637,38 +685,21 @@
       `(~r ~form)
 
       ;; Special handling for binding/with-redefs BEFORE macro expansion
-      (and (symbol? head)
-           (let [head-name (name head)
-                 head-ns (namespace head)]
-             (or (and (= head-name "binding")
-                      (or (= head-ns "clojure.core")
-                          (= head-ns "cljs.core")
-                          (nil? head-ns)))
-                 (and (= head-name "with-redefs")
-                      (or (= head-ns "cljs.core")
-                          (nil? head-ns))))))
+      (binding-operator? head)
       (handle-binding-form ctx form)
 
       ;; Check if this is a macro and expand it — UNLESS it is a registered breakpoint.
       ;; A breakpoint that is ALSO a macro (e.g. `cljs.core/await` on cljs >= 1.12) must be
       ;; dispatched to its handler (the breakpoint clause below), NOT macroexpanded.
-      (and (not (and (symbol? head) (contains? breakpoints (var-name env head))))
-           (if (and head (symbol? head) (:js-globals env))
-             ;; use cljs.analyzer to find macro var info — guard symbol? first:
-             ;; `resolve-macro-var-cljs` casts head to Symbol, so a keyword-fn head
-             ;; like `(:k (await x))` would otherwise throw ClassCastException on cljs
-             ;; (the CLJ branch below already guards `symbol?`).
-             (:macro (resolve-macro-var-cljs env head))
-             ;; use normal Clojure resolve — meta check for SCI compatibility
-             (let [resolved (when (symbol? head) (resolve env head))]
-               (and resolved (:macro (meta resolved))))))
+      (and (not (contains? breakpoints (var-name env head)))
+           (macro-operator? env head))
       (recur ctx
              (apply (if (:js-globals env)
                       (resolve (:name (resolve-macro-var-cljs env head)))
                       (resolve env head))
                     form env tail))
 
-      (or (special-symbol? head) (= head 'let) (= head 'letfn) (= head 'loop) (= head 'fn))
+      (special-operator? head)
       (case head
 
         (quote var clojure.core/import*)
@@ -715,21 +746,25 @@
         (let [bindings-vec (first tail)
               bindings-pairs (partition 2 bindings-vec)
               [syncs [[sym asn] & others]] (split-with #(not (has-breakpoints? (second %) ctx)) bindings-pairs)
-              cont (gensym "cont")
-              updated-ctx (add-env-syms ctx (map first syncs))
-              async-value (gensym "value")]
-          (if asn
-            `(let* [~@(mapcat identity syncs)
-                    ~cont ~(helper ctx [async-value]
-                                   `(let* [~sym ~async-value]
-                                          ~(invert-impl
-                                            (add-env-syms (dissoc updated-ctx :sync-recur?) [sym])
-                                            (if (seq others)
-                                              `(let* [~@(mapcat identity others)] ~@(rest tail))
-                                              `(do ~@(rest tail))))))]
-                   ~(invert-impl (assoc updated-ctx :r cont) asn))
-            `(let* [~@(mapcat identity syncs)]
-                   ~(invert-impl updated-ctx `(do ~@(rest tail))))))
+              updated-ctx (add-env-syms ctx (map first syncs))]
+          `(let* [~@(mapcat identity syncs)]
+                 ~(if asn
+                    (let [suffix (invert-impl
+                                  (add-env-syms (dissoc updated-ctx :sync-recur?) [sym])
+                                  (if (seq others)
+                                    `(let* [~@(mapcat identity others)] ~@(rest tail))
+                                    `(do ~@(rest tail))))
+                          consume (fn [value] `(let* [~sym ~value] ~suffix))
+                          initializer (initializer-form updated-ctx asn)]
+                      (if (direct-invocation? updated-ctx initializer)
+                        ;; An invocation has one result edge. Bind that result in
+                        ;; the operand continuation instead of allocating a join.
+                        (resolve-sequentially updated-ctx initializer #(consume (seq %)))
+                        (let [cont (gensym "cont")
+                              value (gensym "value")]
+                          `(let* [~cont ~(helper ctx [value] (consume value))]
+                                 ~(invert-impl (assoc updated-ctx :r cont) initializer)))))
+                    (invert-impl updated-ctx `(do ~@(rest tail))))))
 
         letfn*
         `(letfn* ~(first tail)
