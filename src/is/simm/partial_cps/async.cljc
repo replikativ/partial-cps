@@ -44,10 +44,13 @@
      `(runtime/call-in-trampoline
        (fn [token#]
          (binding [*in-trampoline* token#]
-           (loop [result# (do ~@body)]
-             (if (runtime/thunk? result#)
-               (recur (runtime/force-thunk result#))
-               result#)))))))
+           ;; The initial segment creates its closures outside the loop.
+           ;; CLJS emits per-iteration closure wrappers inside loop bindings.
+           (let [initial# (do ~@body)]
+             (loop [result# initial#]
+               (if (runtime/thunk? result#)
+                 (recur (runtime/force-thunk result#))
+                 result#))))))))
 
 (defn invoke-continuation
   "Invoke a CPS continuation, handling Thunk returns via trampoline.
