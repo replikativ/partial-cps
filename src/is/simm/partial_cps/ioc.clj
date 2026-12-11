@@ -623,7 +623,7 @@
          ;; macro creates binding forms (with-parent-addr, with-slot), and
          ;; resetting the cache at each level caused exponential re-expansion.
          (~macro-sym [~@(interleave var-syms entered-syms)]
-                     ~(let [body (invert-impl (assoc ctx :r wrapped-r :e wrapped-e)
+                     ~(let [body (invert-impl (assoc ctx :r wrapped-r :e wrapped-e :within-binding? true)
                                               `(do ~@body))]
                         (if (seq scoped)
                           `(~binding-sym [is.simm.partial-cps.runtime/*scope-frame* ~frame] ~body)
@@ -695,8 +695,9 @@
     :else (or (nil? form) (symbol? form) (keyword? form) (string? form)
               (number? form) (boolean? form) (char? form))))
 
-(defn- native-recur-tail? [{:keys [env sync-recur?] :as ctx} suffix]
-  (when sync-recur?
+(defn- native-recur-tail? [{:keys [env sync-recur? within-binding?] :as ctx} suffix]
+  ;; A deferred recur can leave a lexical binding before the next iteration.
+  (when (and sync-recur? (not within-binding?))
     (let [tail (last suffix)]
       (and (seq? tail) (= 'recur (first tail))
            (every? #(native-tail-form? env %) suffix)
@@ -712,7 +713,7 @@
                 cont (gensym "cont")
                 tail (cons 'do suffix)
                 resume (helper ctx [(gensym "_")] (invert-impl (dissoc ctx :sync-recur?) tail))
-                offer (emit args)
+                offer `(and (empty? is.simm.partial-cps.runtime/*scope-frame*) ~(emit args))
                 fallback (emit-breakpoint (assoc ctx :r cont) form handler args)]
             `(let* [~@(interleave args (rest form))]
                    ~(if (native-recur-tail? ctx suffix)
@@ -882,15 +883,20 @@
           form
 
           recur-target
-          ;; Activate trampoline by wrapping in a thunk
+          ;; A bounce transfers control to the next iteration. Evaluate its
+          ;; operands in the current iteration's binding and error scopes.
           (resolve-sequentially ctx tail
                                 (fn [args]
-                                  `(is.simm.partial-cps.runtime/->thunk ~(helper ctx [] `(~recur-target ~@args)))))
+                                  (let [values (mapv (fn [_] (gensym "recur-value")) args)]
+                                    `(let* [~@(interleave values args)]
+                                           (is.simm.partial-cps.runtime/->thunk
+                                            ~(helper ctx [] `(~recur-target ~@values)))))))
 
           :else (throw (ex-info "Can't recur outside loop" {:form form})))
 
         try
-        (let [catch-or-finally? #(and (seq? %) (#{'catch 'finally} (first %)))
+        (let [ctx (dissoc ctx :sync-recur?)
+              catch-or-finally? #(and (seq? %) (#{'catch 'finally} (first %)))
               [body cfs] (split-with #(not (catch-or-finally? %)) tail)
               [catches finally] (if (->> cfs last first (= 'finally))
                                   [(drop-last cfs) (rest (last cfs))]
@@ -999,8 +1005,10 @@
     An optional `:statement-offer` receives the context and an eager
     breakpoint in statement position. It may return an emitter of an
     expression over the already evaluated arguments. A truthy result means
-    the statement completed synchronously. On refusal the ordinary breakpoint
-    runs with the same arguments. A refusal must leave the effect unperformed."
+    the statement completed synchronously and entering the suffix directly
+    preserves the breakpoint's observable effects and scope. On refusal the ordinary breakpoint
+    runs with the same arguments. A refusal must leave the effect unperformed.
+    An installed lexical scope adapter uses the ordinary breakpoint path."
   [ctx form]
   (let [expansion-cache (or (:expansion-cache ctx) (atom {}))
         breakpoint-cache (or (:breakpoint-cache ctx) (atom {}))

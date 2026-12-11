@@ -99,3 +99,74 @@
   (let [op (fn ([] true) ([resolve _] (resolve nil)))
         form `(fn [~'op] (async-with-offers ~@(repeat 192 `(async/await ~'op)) :done))]
     (is (= :done (((eval form) op) identity identity)))))
+
+(def ^:dynamic *managed-value* :outer)
+(def ^:dynamic *plain-value* :outer)
+
+(defn restore-managed-value [value _]
+  [:restored value])
+
+(ioc/register-binding-scope! `*managed-value* `identity `restore-managed-value)
+
+(deftest an-active-scope-adapter-keeps-its-continuation
+  (let [events (atom [])
+        operation (fn
+                    ([] (swap! events conj :offer) true)
+                    ([resolve _] (swap! events conj :ordinary) (resolve nil)))
+        run (async-with-offers
+             (binding [*managed-value* :inner]
+               (async/await operation)
+               *managed-value*))]
+    (is (= [:restored :inner] (run identity #(throw %))))
+    (is (= [:ordinary] @events))
+    (is (= :outer *managed-value*))))
+
+(deftest a-loop-in-a-binding-shares-its-resume-path
+  (let [run (fn [admit?]
+              (let [operation (fn ([] admit?) ([resolve _] (resolve nil)))]
+                ((async-with-offers
+                  (binding [*plain-value* :inner]
+                    (loop [i 0 seen []]
+                      (if (< i 2)
+                        (do (async/await operation)
+                            (recur (inc i) (conj seen *plain-value*)))
+                        [seen *plain-value*]))))
+                 identity #(throw %))))]
+    (is (= (run false) (run true)))
+    (is (= :outer *plain-value*))))
+
+(deftest offers-can-resume-a-loop-across-a-try-boundary
+  (let [operation (fn ([] true) ([resolve _] (resolve nil)))
+        from-body (async-with-offers
+                   (loop [i 0]
+                     (if (< i 2)
+                       (try (async/await operation)
+                            (recur (inc i)))
+                       i)))
+        from-catch (async-with-offers
+                    (loop [i 0]
+                      (if (< i 2)
+                        (try (async/await operation)
+                             (throw (ex-info "Use the catch" {}))
+                             (catch clojure.lang.ExceptionInfo _
+                               (async/await operation)
+                               (recur (inc i))))
+                        i)))]
+    (is (= 2 (from-body identity #(throw %))))
+    (is (= 2 (from-catch identity #(throw %))))))
+
+(deftest recur-operands-run-in-the-iteration-error-scope
+  (let [run (fn [admit?]
+              (let [events (atom [])
+                    operation (fn ([] admit?) ([resolve _] (resolve nil)))
+                    fail (fn [] (swap! events conj :operand) (throw (ex-info "Bad operand" {})))
+                    body (async-with-offers
+                          (try
+                            (loop [i 0]
+                              (if (zero? i)
+                                (do (async/await operation) (recur (fail)))
+                                i))
+                            (catch clojure.lang.ExceptionInfo _ :caught)
+                            (finally (swap! events conj :cleanup))))]
+                [(body identity #(throw %)) @events]))]
+    (is (= [:caught [:operand :cleanup]] (run false) (run true)))))
