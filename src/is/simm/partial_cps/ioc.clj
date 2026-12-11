@@ -667,6 +667,43 @@
               (not (binding-operator? head))
               (not (contains? breakpoints (var-name env head)))))))
 
+(defn- emit-breakpoint [ctx form handler args]
+  (let [resume (gensym "resume")
+        reject (gensym "reject")
+        eager? (::eager-arguments (meta handler))
+        arguments (if eager? (mapv (fn [_] (gensym "argument")) args) args)]
+    `(let [~@(when eager? (interleave arguments args))
+           ~resume (is.simm.partial-cps.runtime/scope-continuation ~(:r ctx))
+           ~reject (is.simm.partial-cps.runtime/scope-continuation ~(:e ctx))]
+       ~((handler (assoc ctx :form form) resume reject) arguments))))
+
+(defn- offer-statement [{:keys [env breakpoints statement-offer] :as ctx} form suffix]
+  (when (and statement-offer (seq suffix) (seq? form))
+    (when-let [handler (some-> (get breakpoints (var-name env (first form))) resolve)]
+      (when (and (::eager-arguments (meta handler))
+                 (not-any? #(has-breakpoints? % (dissoc ctx :recur-target)) (rest form)))
+        (when-let [emit (statement-offer ctx form)]
+          (let [args (mapv (fn [_] (gensym "argument")) (rest form))
+                cont (gensym "cont")
+                suffix (cons 'do suffix)
+                ;; A refusal still runs the ordinary suffix. Emit it once
+                ;; without offers, to bound code size for consecutive offers.
+                slow (dissoc ctx :sync-recur? :statement-offer)]
+            `(let* [~@(interleave args (rest form))]
+                   (if ~(emit args)
+                     ~(invert-impl ctx suffix)
+                     (let* [~cont ~(helper ctx [(gensym "_")] (invert-impl slow suffix))]
+                           ~(emit-breakpoint (assoc ctx :r cont) form handler args))))))))))
+
+(defn- statements [forms]
+  ;; Macros such as doseq put their body in a do before the loop's recur.
+  ;; A nonempty do has no lexical scope, so its statements share the suffix.
+  (mapcat (fn [form]
+            (if (and (seq? form) (= 'do (first form)) (next form))
+              (statements (rest form))
+              [form]))
+          forms))
+
 (defn invert-impl
   "Internal implementation of invert. Assumes expansion-map is already in ctx."
   [{:keys [r             ; symbol of continuation function (resolve)
@@ -772,15 +809,17 @@
                                `(do ~@(rest tail))))
 
         do
-        (let [[syncs [asn & others]] (split-with #(not (has-breakpoints? % ctx)) tail)
+        (let [forms (if (:statement-offer ctx) (statements tail) tail)
+              [syncs [asn & others]] (split-with #(not (has-breakpoints? % ctx)) forms)
               cont (gensym "cont")]
           (if asn
             `(do ~@syncs
-                 ~(if others
-                    `(let* [~cont ~(helper ctx [(gensym "_")]
-                                           (invert-impl (dissoc ctx :sync-recur?) `(do ~@others)))]
-                           ~(invert-impl (assoc ctx :r cont) asn))
-                    (invert-impl ctx asn)))
+                 ~(or (offer-statement ctx asn others)
+                      (if others
+                        `(let* [~cont ~(helper ctx [(gensym "_")]
+                                               (invert-impl (dissoc ctx :sync-recur?) `(do ~@others)))]
+                               ~(invert-impl (assoc ctx :r cont) asn))
+                        (invert-impl ctx asn))))
             `(~r ~form)))
 
         loop*
@@ -903,19 +942,8 @@
       ;; was READ from source; a call produced by another macro has none
       ;; (syntax-quote strips them), never a wrong one. There is no :file:
       ;; a site key needs the namespace as well, or the form itself.
-      (let [handler (resolve (breakpoints (var-name env head)))
-            resume (gensym "resume") reject (gensym "reject")]
-        (resolve-sequentially
-         ctx (rest form)
-         (fn [args]
-           (let [;; Function-style handlers opt in to evaluation before scope capture.
-                 ;; Other handlers retain control over their original argument forms.
-                 eager? (::eager-arguments (meta handler))
-                 arguments (if eager? (mapv (fn [_] (gensym "argument")) args) args)]
-             `(let [~@(when eager? (interleave arguments args))
-                    ~resume (is.simm.partial-cps.runtime/scope-continuation ~r)
-                    ~reject (is.simm.partial-cps.runtime/scope-continuation ~e)]
-                ~((handler (assoc ctx :form form) resume reject) arguments))))))
+      (let [handler (resolve (breakpoints (var-name env head)))]
+        (resolve-sequentially ctx (rest form) #(emit-breakpoint ctx form handler %)))
 
       (seq? form)
       (resolve-sequentially ctx form (fn [form] `(~r ~(seq form))))
@@ -939,7 +967,13 @@
    - expansion-cache: avoids re-expanding the same macros
    - breakpoint-cache: avoids re-traversing the same sub-trees in has-breakpoints?
    Also tags the env with ::in-cps-transform so macros can detect they are being
-   expanded inside a CPS transformation and skip unnecessary branches."
+    expanded inside a CPS transformation and skip unnecessary branches.
+
+    An optional `:statement-offer` receives the context and an eager
+    breakpoint in statement position. It may return an emitter of an
+    expression over the already evaluated arguments. A truthy result means
+    the statement completed synchronously. On refusal the ordinary breakpoint
+    runs with the same arguments. A refusal must leave the effect unperformed."
   [ctx form]
   (let [expansion-cache (or (:expansion-cache ctx) (atom {}))
         breakpoint-cache (or (:breakpoint-cache ctx) (atom {}))
