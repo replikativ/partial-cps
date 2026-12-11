@@ -1,6 +1,7 @@
 (ns is.simm.partial-cps.breakpoint-form-test
   "A breakpoint handler receives the call form, with its source position."
   (:require [clojure.test :refer [deftest is]]
+            [is.simm.partial-cps.async :as async]
             [is.simm.partial-cps.ioc :as ioc]
             [is.simm.partial-cps.runtime :as runtime]))
 
@@ -33,3 +34,139 @@
                    [first-site branch (when true (here))]))]
     (is (every? (fn [[line column]] (and (pos-int? line) (pos-int? column))) [a b c]))
     (is (= 3 (count (distinct [a b c]))) "three call sites, three positions")))
+
+(defmacro async-with-offers [& body]
+  (let [r (gensym "resolve")
+        e (gensym "reject")
+        params {:r r :e e :env &env :breakpoints async/breakpoints
+                :statement-offer (fn [_ _] (fn [[operation]] `(~operation)))}]
+    `(fn [~r ~e]
+       (async/with-trampoline ~(ioc/invert params (cons 'do body))))))
+
+(deftest eager-statement-offers-preserve-native-loop-and-suspended-suffix
+  (let [events (atom [])
+        parked (promise)
+        finished (promise)
+        operation (fn [i]
+                    (swap! events conj [:arg i])
+                    (fn
+                      ([] (swap! events conj [:offer i]) (zero? i))
+                      ([resolve _] (swap! events conj [:ordinary i]) (deliver parked resolve))))
+        run (async-with-offers
+             (dotimes [i 2]
+               (do (async/await (operation i))
+                   (swap! events conj [:suffix i])))
+             :done)]
+    (run #(deliver finished %) #(deliver finished %))
+    (let [resume (deref parked 1000 nil)]
+      (is (= [[:arg 0] [:offer 0] [:suffix 0] [:arg 1] [:offer 1] [:ordinary 1]] @events))
+      (is (not (realized? finished)))
+      (is (ifn? resume))
+      (when resume (resume :unused)))
+    (is (= :done (deref finished 1000 nil)))
+    (is (= [:suffix 1] (peek @events)))))
+
+(deftest statement-offers-exclude-results-and-suspending-arguments
+  (let [events (atom [])
+        argument (fn [_ reject] (reject (ex-info "argument rejected" {})))
+        op (fn ([resolve _] (resolve :ordinary))
+             ([] (throw (ex-info "unexpected offer" {}))))
+        run (async-with-offers
+             (try
+               (async/await (async/await argument))
+               (swap! events conj :unreachable)
+               (catch clojure.lang.ExceptionInfo ex (swap! events conj (ex-message ex))))
+             (async/await op))]
+    (is (= :ordinary (run identity identity)))
+    (is (= ["argument rejected"] @events))))
+
+(defmacro unique-site []
+  (list 'quote (gensym "site")))
+
+(deftest offer-and-refusal-use-the-same-macro-expansion
+  (let [operation (fn [admitted?]
+                    (fn ([] admitted?)
+                      ([resolve _] (resolve :unused))))
+        run (fn [admitted?]
+              ((async-with-offers
+                (async/await (operation admitted?))
+                (unique-site))
+               identity identity))]
+    (is (symbol? (run true)))
+    (is (= (run true) (run false)))))
+
+(deftest long-statement-offer-chains-compile
+  (let [op (fn ([] true) ([resolve _] (resolve nil)))
+        form `(fn [~'op] (async-with-offers ~@(repeat 192 `(async/await ~'op)) :done))]
+    (is (= :done (((eval form) op) identity identity)))))
+
+(def ^:dynamic *managed-value* :outer)
+(def ^:dynamic *plain-value* :outer)
+
+(defn restore-managed-value [value _]
+  [:restored value])
+
+(ioc/register-binding-scope! `*managed-value* `identity `restore-managed-value)
+
+(deftest an-active-scope-adapter-keeps-its-continuation
+  (let [events (atom [])
+        operation (fn
+                    ([] (swap! events conj :offer) true)
+                    ([resolve _] (swap! events conj :ordinary) (resolve nil)))
+        run (async-with-offers
+             (binding [*managed-value* :inner]
+               (async/await operation)
+               *managed-value*))]
+    (is (= [:restored :inner] (run identity #(throw %))))
+    (is (= [:ordinary] @events))
+    (is (= :outer *managed-value*))))
+
+(deftest a-loop-in-a-binding-shares-its-resume-path
+  (let [run (fn [admit?]
+              (let [operation (fn ([] admit?) ([resolve _] (resolve nil)))]
+                ((async-with-offers
+                  (binding [*plain-value* :inner]
+                    (loop [i 0 seen []]
+                      (if (< i 2)
+                        (do (async/await operation)
+                            (recur (inc i) (conj seen *plain-value*)))
+                        [seen *plain-value*]))))
+                 identity #(throw %))))]
+    (is (= (run false) (run true)))
+    (is (= :outer *plain-value*))))
+
+(deftest offers-can-resume-a-loop-across-a-try-boundary
+  (let [operation (fn ([] true) ([resolve _] (resolve nil)))
+        from-body (async-with-offers
+                   (loop [i 0]
+                     (if (< i 2)
+                       (try (async/await operation)
+                            (recur (inc i)))
+                       i)))
+        from-catch (async-with-offers
+                    (loop [i 0]
+                      (if (< i 2)
+                        (try (async/await operation)
+                             (throw (ex-info "Use the catch" {}))
+                             (catch clojure.lang.ExceptionInfo _
+                               (async/await operation)
+                               (recur (inc i))))
+                        i)))]
+    (is (= 2 (from-body identity #(throw %))))
+    (is (= 2 (from-catch identity #(throw %))))))
+
+(deftest recur-operands-run-in-the-iteration-error-scope
+  (let [run (fn [admit?]
+              (let [events (atom [])
+                    operation (fn ([] admit?) ([resolve _] (resolve nil)))
+                    fail (fn [] (swap! events conj :operand) (throw (ex-info "Bad operand" {})))
+                    body (async-with-offers
+                          (try
+                            (loop [i 0]
+                              (if (zero? i)
+                                (do (async/await operation) (recur (fail)))
+                                i))
+                            (catch clojure.lang.ExceptionInfo _ :caught)
+                            (finally (swap! events conj :cleanup))))]
+                [(body identity #(throw %)) @events]))]
+    (is (= [:caught [:operand :cleanup]] (run false) (run true)))))
