@@ -1,6 +1,7 @@
 (ns is.simm.partial-cps.breakpoint-form-test
   "A breakpoint handler receives the call form, with its source position."
   (:require [clojure.test :refer [deftest is]]
+            [is.simm.partial-cps.async :as async]
             [is.simm.partial-cps.ioc :as ioc]
             [is.simm.partial-cps.runtime :as runtime]))
 
@@ -33,3 +34,48 @@
                    [first-site branch (when true (here))]))]
     (is (every? (fn [[line column]] (and (pos-int? line) (pos-int? column))) [a b c]))
     (is (= 3 (count (distinct [a b c]))) "three call sites, three positions")))
+
+(defmacro async-with-offers [& body]
+  (let [r (gensym "resolve")
+        e (gensym "reject")
+        params {:r r :e e :env &env :breakpoints async/breakpoints
+                :statement-offer (fn [_ _] (fn [[operation]] `(~operation)))}]
+    `(fn [~r ~e]
+       (async/with-trampoline ~(ioc/invert params (cons 'do body))))))
+
+(deftest eager-statement-offers-preserve-native-loop-and-suspended-suffix
+  (let [events (atom [])
+        parked (promise)
+        finished (promise)
+        operation (fn [i]
+                    (swap! events conj [:arg i])
+                    (fn
+                      ([] (swap! events conj [:offer i]) (zero? i))
+                      ([resolve _] (swap! events conj [:ordinary i]) (deliver parked resolve))))
+        run (async-with-offers
+             (dotimes [i 2]
+               (do (async/await (operation i))
+                   (swap! events conj [:suffix i])))
+             :done)]
+    (run #(deliver finished %) #(deliver finished %))
+    (let [resume (deref parked 1000 nil)]
+      (is (= [[:arg 0] [:offer 0] [:suffix 0] [:arg 1] [:offer 1] [:ordinary 1]] @events))
+      (is (not (realized? finished)))
+      (is (ifn? resume))
+      (when resume (resume :unused)))
+    (is (= :done (deref finished 1000 nil)))
+    (is (= [:suffix 1] (peek @events)))))
+
+(deftest statement-offers-exclude-results-and-suspending-arguments
+  (let [events (atom [])
+        argument (fn [_ reject] (reject (ex-info "argument rejected" {})))
+        op (fn ([resolve _] (resolve :ordinary))
+             ([] (throw (ex-info "unexpected offer" {}))))
+        run (async-with-offers
+             (try
+               (async/await (async/await argument))
+               (swap! events conj :unreachable)
+               (catch clojure.lang.ExceptionInfo ex (swap! events conj (ex-message ex))))
+             (async/await op))]
+    (is (= :ordinary (run identity identity)))
+    (is (= ["argument rejected"] @events))))
