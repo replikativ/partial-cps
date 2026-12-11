@@ -677,6 +677,31 @@
            ~reject (is.simm.partial-cps.runtime/scope-continuation ~(:e ctx))]
        ~((handler (assoc ctx :form form) resume reject) arguments))))
 
+(defn- native-tail-form? [env form]
+  (cond
+    (seq? form)
+    (let [head (first form)]
+      (cond
+        (= 'quote head) true
+        (= 'recur head) (every? #(native-tail-form? env %) (rest form))
+        (and (symbol? head) (not (special-operator? head)) (not (macro-operator? env head)))
+        (let [v (if (:js-globals env) (resolve-var-cljs env head) (meta (resolve env head)))]
+          (and (or (not (or (:inline v) (get-in v [:meta :inline])))
+                   (contains? #{"clojure.core" "cljs.core"} (some-> (var-name env head) namespace)))
+               (every? #(native-tail-form? env %) (rest form))))
+        :else false))
+
+    (coll? form) (every? #(native-tail-form? env %) form)
+    :else (or (nil? form) (symbol? form) (keyword? form) (string? form)
+              (number? form) (boolean? form) (char? form))))
+
+(defn- native-recur-tail? [{:keys [env sync-recur?] :as ctx} suffix]
+  (when sync-recur?
+    (let [tail (last suffix)]
+      (and (seq? tail) (= 'recur (first tail))
+           (every? #(native-tail-form? env %) suffix)
+           (not-any? #(has-breakpoints? % (dissoc ctx :recur-target)) suffix)))))
+
 (defn- offer-statement [{:keys [env breakpoints statement-offer] :as ctx} form suffix]
   (when (and statement-offer (seq suffix) (seq? form))
     (when-let [handler (some-> (get breakpoints (var-name env (first form))) resolve)]
@@ -685,15 +710,17 @@
         (when-let [emit (statement-offer ctx form)]
           (let [args (mapv (fn [_] (gensym "argument")) (rest form))
                 cont (gensym "cont")
-                suffix (cons 'do suffix)
-                ;; A refusal still runs the ordinary suffix. Emit it once
-                ;; without offers, to bound code size for consecutive offers.
-                slow (dissoc ctx :sync-recur? :statement-offer)]
+                tail (cons 'do suffix)
+                resume (helper ctx [(gensym "_")] (invert-impl (dissoc ctx :sync-recur?) tail))
+                offer (emit args)
+                fallback (emit-breakpoint (assoc ctx :r cont) form handler args)]
             `(let* [~@(interleave args (rest form))]
-                   (if ~(emit args)
-                     ~(invert-impl ctx suffix)
-                     (let* [~cont ~(helper ctx [(gensym "_")] (invert-impl slow suffix))]
-                           ~(emit-breakpoint (assoc ctx :r cont) form handler args))))))))))
+                   ~(if (native-recur-tail? ctx suffix)
+                      ;; Only a straight-line, expansion-stable tail can run as
+                      ;; native recur. All other tails have one shared lowering.
+                      `(if ~offer ~tail (let* [~cont ~resume] ~fallback))
+                      `(let* [~cont ~resume]
+                             (if ~offer (~cont nil) ~fallback))))))))))
 
 (defn- statements [forms]
   ;; Macros such as doseq put their body in a do before the loop's recur.

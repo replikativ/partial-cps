@@ -79,3 +79,23 @@
              (async/await op))]
     (is (= :ordinary (run identity identity)))
     (is (= ["argument rejected"] @events))))
+
+(defmacro unique-site []
+  (list 'quote (gensym "site")))
+
+(deftest offer-and-refusal-use-the-same-macro-expansion
+  (let [operation (fn [admitted?]
+                    (fn ([] admitted?)
+                      ([resolve _] (resolve :unused))))
+        run (fn [admitted?]
+              ((async-with-offers
+                (async/await (operation admitted?))
+                (unique-site))
+               identity identity))]
+    (is (symbol? (run true)))
+    (is (= (run true) (run false)))))
+
+(deftest long-statement-offer-chains-compile
+  (let [op (fn ([] true) ([resolve _] (resolve nil)))
+        form `(fn [~'op] (async-with-offers ~@(repeat 192 `(async/await ~'op)) :done))]
+    (is (= :done (((eval form) op) identity identity)))))
