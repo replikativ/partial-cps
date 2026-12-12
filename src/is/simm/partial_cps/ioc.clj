@@ -623,7 +623,7 @@
          ;; macro creates binding forms (with-parent-addr, with-slot), and
          ;; resetting the cache at each level caused exponential re-expansion.
          (~macro-sym [~@(interleave var-syms entered-syms)]
-                     ~(let [body (invert-impl (assoc ctx :r wrapped-r :e wrapped-e :within-binding? true)
+                     ~(let [body (invert-impl (assoc ctx :r wrapped-r :e wrapped-e)
                                               `(do ~@body))]
                         (if (seq scoped)
                           `(~binding-sym [is.simm.partial-cps.runtime/*scope-frame* ~frame] ~body)
@@ -677,51 +677,17 @@
            ~reject (is.simm.partial-cps.runtime/scope-continuation ~(:e ctx))]
        ~((handler (assoc ctx :form form) resume reject) arguments))))
 
-(defn- native-tail-form? [env form]
-  (cond
-    (seq? form)
-    (let [head (first form)]
-      (cond
-        (= 'quote head) true
-        (= 'recur head) (every? #(native-tail-form? env %) (rest form))
-        (and (symbol? head) (not (special-operator? head)) (not (macro-operator? env head)))
-        (let [v (if (:js-globals env) (resolve-var-cljs env head) (meta (resolve env head)))]
-          (and (or (not (or (:inline v) (get-in v [:meta :inline])))
-                   (contains? #{"clojure.core" "cljs.core"} (some-> (var-name env head) namespace)))
-               (every? #(native-tail-form? env %) (rest form))))
-        :else false))
-
-    (coll? form) (every? #(native-tail-form? env %) form)
-    :else (or (nil? form) (symbol? form) (keyword? form) (string? form)
-              (number? form) (boolean? form) (char? form))))
-
-(defn- native-recur-tail? [{:keys [env sync-recur? within-binding?] :as ctx} suffix]
-  ;; A deferred recur can leave a lexical binding before the next iteration.
-  (when (and sync-recur? (not within-binding?))
-    (let [tail (last suffix)]
-      (and (seq? tail) (= 'recur (first tail))
-           (every? #(native-tail-form? env %) suffix)
-           (not-any? #(has-breakpoints? % (dissoc ctx :recur-target)) suffix)))))
-
-(defn- offer-statement [{:keys [env breakpoints statement-offer] :as ctx} form suffix]
-  (when (and statement-offer (seq suffix) (seq? form))
+(defn- offer-statement [{:keys [env breakpoints statement-offer r] :as ctx} form]
+  (when (and statement-offer (seq? form))
     (when-let [handler (some-> (get breakpoints (var-name env (first form))) resolve)]
       (when (and (::eager-arguments (meta handler))
                  (not-any? #(has-breakpoints? % (dissoc ctx :recur-target)) (rest form)))
         (when-let [emit (statement-offer ctx form)]
-          (let [args (mapv (fn [_] (gensym "argument")) (rest form))
-                cont (gensym "cont")
-                tail (cons 'do suffix)
-                resume (helper ctx [(gensym "_")] (invert-impl (dissoc ctx :sync-recur?) tail))
-                offer `(and (empty? is.simm.partial-cps.runtime/*scope-frame*) ~(emit args))
-                fallback (emit-breakpoint (assoc ctx :r cont) form handler args)]
+          (let [args (mapv (fn [_] (gensym "argument")) (rest form))]
             `(let* [~@(interleave args (rest form))]
-                   ~(if (native-recur-tail? ctx suffix)
-                      ;; Only a straight-line, expansion-stable tail can run as
-                      ;; native recur. All other tails have one shared lowering.
-                      `(if ~offer ~tail (let* [~cont ~resume] ~fallback))
-                      `(let* [~cont ~resume]
-                             (if ~offer (~cont nil) ~fallback))))))))))
+                   (if (and (empty? is.simm.partial-cps.runtime/*scope-frame*) ~(emit args))
+                     (~r nil)
+                     ~(emit-breakpoint ctx form handler args)))))))))
 
 (defn- statements [forms]
   ;; Macros such as doseq put their body in a do before the loop's recur.
@@ -842,12 +808,15 @@
               cont (gensym "cont")]
           (if asn
             `(do ~@syncs
-                 ~(or (offer-statement ctx asn others)
-                      (if others
-                        `(let* [~cont ~(helper ctx [(gensym "_")]
-                                               (invert-impl (dissoc ctx :sync-recur?) `(do ~@others)))]
-                               ~(invert-impl (assoc ctx :r cont) asn))
-                        (invert-impl ctx asn))))
+                 ~(if others
+                    (let [statement-ctx (assoc ctx :r cont)]
+                      ;; Both completions enter the same lowered suffix, including
+                      ;; its loop transfer, lexical cleanup and exception handlers.
+                      `(let* [~cont ~(helper ctx [(gensym "_")]
+                                             (invert-impl (dissoc ctx :sync-recur?) `(do ~@others)))]
+                             ~(or (offer-statement statement-ctx asn)
+                                  (invert-impl statement-ctx asn))))
+                    (invert-impl ctx asn)))
             `(~r ~form)))
 
         loop*
@@ -1000,14 +969,14 @@
    - expansion-cache: avoids re-expanding the same macros
    - breakpoint-cache: avoids re-traversing the same sub-trees in has-breakpoints?
    Also tags the env with ::in-cps-transform so macros can detect they are being
-    expanded inside a CPS transformation and skip unnecessary branches.
+   expanded inside a CPS transformation and skip unnecessary branches.
 
     An optional `:statement-offer` receives the context and an eager
     breakpoint in statement position. It may return an emitter of an
     expression over the already evaluated arguments. A truthy result means
-    the statement completed synchronously and entering the suffix directly
-    preserves the breakpoint's observable effects and scope. On refusal the ordinary breakpoint
-    runs with the same arguments. A refusal must leave the effect unperformed.
+    the statement completed synchronously. Its continuation receives nil
+    because the result is discarded. Refusal must leave the effect unperformed.
+    The ordinary handler then receives the same arguments and continuation.
     An installed lexical scope adapter uses the ordinary breakpoint path."
   [ctx form]
   (let [expansion-cache (or (:expansion-cache ctx) (atom {}))

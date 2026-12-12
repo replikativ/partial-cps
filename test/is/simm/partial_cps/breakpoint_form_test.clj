@@ -43,7 +43,7 @@
     `(fn [~r ~e]
        (async/with-trampoline ~(ioc/invert params (cons 'do body))))))
 
-(deftest eager-statement-offers-preserve-native-loop-and-suspended-suffix
+(deftest eager-statement-offers-share-loop-suffix-across-suspension
   (let [events (atom [])
         parked (promise)
         finished (promise)
@@ -65,6 +65,18 @@
       (when resume (resume :unused)))
     (is (= :done (deref finished 1000 nil)))
     (is (= [:suffix 1] (peek @events)))))
+
+(deftest offered-loop-has-one-lowered-suffix
+  ;; Inspect the emitted program as well as its behavior. A duplicated loop
+  ;; tail can run exactly once and still be compiled in two different scopes.
+  (let [program (macroexpand-1
+                 `(async-with-offers
+                   (loop [i# 0]
+                     (when (< i# 2)
+                       (async/await ~'operation)
+                       (~'record-step i#)
+                       (recur (inc i#))))))]
+    (is (= 1 (count (filter #{'record-step} (tree-seq coll? seq program)))))))
 
 (deftest statement-offers-exclude-results-and-suspending-arguments
   (let [events (atom [])
