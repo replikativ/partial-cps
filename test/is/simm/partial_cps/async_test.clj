@@ -798,3 +798,21 @@
                    :owns? (runtime/owns-trampoline? token)}))]
       (is (= {:fresh? true :owns? true} seen))
       (is (runtime/owns-trampoline? outer) "the outer activation is restored"))))
+
+(deftest binding-discovery-preserves-with-redefs
+  (let [task (async
+              [(with-redefs [*test-var* :inner]
+                 (await (fn [ok _] (ok *test-var*))))
+               *test-var*])]
+    (is (= [:inner :outer] (task identity #(throw %))))
+    (is (= :outer *test-var*))))
+
+(deftest local-calls-are-not-binding-or-catch-clauses
+  (let [task (async (let [catch vector
+                          binding vector
+                          ready (fn [v] (fn [ok _] (ok v)))]
+                      [(catch (await (ready 2)))
+                       (binding :a (await (ready 3)))
+                       (try (throw (ex-info "expected" {}))
+                            (catch Exception err (catch (await (ready (ex-message err))))))]))]
+    (is (= [[2] [:a 3] ["expected"]] (task identity #(throw %))))))

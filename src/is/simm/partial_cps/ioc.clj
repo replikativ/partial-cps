@@ -73,6 +73,20 @@
       (or (contains? (:opaque-scopes ctx) resolved)
           (:partial-cps/scope (meta v))))))
 
+(defn- local-name? [env sym]
+  (contains? (if (:js-globals env) (:locals env) env) sym))
+
+(defn- catch-clause? [form]
+  (and (seq? form) (= 'catch (first form))))
+
+(defn- binding-operator? [env head]
+  (when (and (symbol? head) (not (local-name? env head)))
+    (let [n (namespace head)]
+      (case (name head)
+        "binding" (contains? #{nil "clojure.core" "cljs.core"} n)
+        "with-redefs" (contains? #{nil "cljs.core"} n)
+        false))))
+
 (defn- case-expressions [env form]
   ;; Skip dispatch literals and the JVM hash table's keys.
   (if (:js-globals env)
@@ -133,9 +147,12 @@
                       letfn* (let [env' (bind-locals env (take-nth 2 (second f)))]
                                (doseq [x (concat (take-nth 2 (rest (second f))) (nnext f))]
                                  (scan env' x)))
-                      catch (let [[_ _cls local & body] f
-                                  env' (bind-locals env [local])]
-                              (doseq [x body] (scan env' x)))
+                      try (doseq [clause (rest f)]
+                            (if (catch-clause? clause)
+                              (let [[_ _cls local & body] clause
+                                    env' (bind-locals env [local])]
+                                (doseq [x body] (scan env' x)))
+                              (scan env clause)))
                       case* (doseq [x (case-expressions env f)] (scan env x))
                       (reify* deftype*)
                       (let [fields (if (= head 'deftype*) (nth f 3) [])
@@ -213,10 +230,14 @@
           (assert-no-bare-breakpoints! bound init))
         (some #(has-breakpoints? % bound) body))
 
-      catch
-      (let [[_ _ local & body] form
-            bound (add-env-syms ctx [local])]
-        (some #(has-breakpoints? % bound) body))
+      try
+      (some (fn [clause]
+              (if (catch-clause? clause)
+                (let [[_ _ local & body] clause
+                      bound (add-env-syms ctx [local])]
+                  (some #(has-breakpoints? % bound) body))
+                (has-breakpoints? clause ctx)))
+            (rest form))
 
       (fn* deftype* reify*)
       (do (assert-no-bare-breakpoints! ctx form) false)
@@ -238,6 +259,9 @@
             result (cond
                      (and (symbol? head) (contains? breakpoints (var-name env head))) true
                      (and recur-target (= 'recur head)) true
+                     ;; Lowering owns this scope. Expanding with-redefs here
+                     ;; would mistake its generated thunk for a user callback.
+                     (binding-operator? env head) (some #(has-breakpoints? % ctx) (rest form))
                      :else
                      (let [expanded (expansion form env expansion-cache)]
                        (if (and expanded (not (identical? form (first expanded))))
@@ -419,9 +443,14 @@
                   (let* loop*) (emit-bindings scope form)
                   letfn* (emit-letfn scope form)
                   fn* (emit-fn scope form)
-                  catch (let [[type sym & body] tail
-                              local (if cljs? sym (vary-meta sym assoc :tag type))]
-                          (list* head type sym (emit-body (bind scope [local]) body)))
+                  try (cons head
+                            (mapv (fn [clause]
+                                    (if (catch-clause? clause)
+                                      (let [[_ type sym & body] clause
+                                            local (if cljs? sym (vary-meta sym assoc :tag type))]
+                                        (list* 'catch type sym (emit-body (bind scope [local]) body)))
+                                      (emit scope clause)))
+                                  tail))
                   case* (emit-case scope form)
                   ;; Type methods only see their fields. Reify methods on
                   ;; the JVM can close over the enclosing lexical scope.
@@ -691,17 +720,9 @@
 (defn- special-operator? [head]
   (or (special-symbol? head) (#{'let 'letfn 'loop 'fn} head)))
 
-(defn- binding-operator? [head]
-  (when (symbol? head)
-    (let [n (namespace head)]
-      (case (name head)
-        "binding" (contains? #{nil "clojure.core" "cljs.core"} n)
-        "with-redefs" (contains? #{nil "cljs.core"} n)
-        false))))
-
 (defn- initializer-form [{:keys [env breakpoints expansion-cache] :as ctx} form]
   (let [head (when (seq? form) (first form))]
-    (if (and (not (binding-operator? head))
+    (if (and (not (binding-operator? env head))
              (not (contains? breakpoints (var-name env head)))
              (macro-operator? env head))
       (recur ctx (first (expansion form env expansion-cache)))
@@ -711,7 +732,7 @@
   (and (seq? form)
        (let [head (first form)]
          (and (not (special-operator? head))
-              (not (binding-operator? head))
+              (not (binding-operator? env head))
               (not (contains? breakpoints (var-name env head)))))))
 
 (defn- emit-breakpoint [ctx form handler args]
@@ -763,7 +784,7 @@
       `(~r ~form)
 
       ;; Special handling for binding/with-redefs BEFORE macro expansion
-      (binding-operator? head)
+      (binding-operator? env head)
       (handle-binding-form ctx form)
 
       ;; Check if this is a macro and expand it — UNLESS it is a registered breakpoint.
@@ -773,7 +794,8 @@
            (macro-operator? env head))
       (recur ctx (first (expansion form env (:expansion-cache ctx))))
 
-      (special-operator? head)
+      (and (special-operator? head)
+           (not (and (#{'catch 'finally} head) (local-name? env head))))
       (case head
 
         (quote var clojure.core/import*)
