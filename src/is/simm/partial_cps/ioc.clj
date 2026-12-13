@@ -33,6 +33,27 @@
             (when (and nm nsp)
               (symbol (str nsp) (name nm)))))))))
 
+(defn- expand-clj [v form env]
+  (try
+    [(apply v form env (rest form)) true]
+    (catch Exception cause
+      ;; A cast may also have failed inside unrelated macro code. Report the
+      ;; expansion context, preserve the cause and never retry the macro.
+      ;; SCI can load this namespace without exposing JVM exception classes.
+      (let [cast-error (resolve 'java.lang.ClassCastException)
+            locals (when (and cast-error (instance? cast-error cause))
+                     (into #{} (keep (fn [[s b]] (when (and (symbol? s) (true? b)) s))) env))]
+        (if (empty? locals)
+          (throw cause)
+          (throw (ex-info
+                  (str "Cast failed expanding " (first form) " with CPS locals " locals
+                       ". Their &env entries indicate presence only. "
+                       "If the macro needs JVM binding descriptors, expand it in "
+                       "a synchronous function defined outside CPS.")
+                  (merge (select-keys (meta form) [:line :column])
+                         {:type ::macro-cast :macro (first form) :locals locals :file *file*})
+                  cause)))))))
+
 (defn expand-macro
   "Expand a macro form if it's actually a macro. Returns [expanded changed?]"
   [form env]
@@ -48,16 +69,22 @@
         ;; Clojure — use meta check for SCI compatibility (SCI vars lack .isMacro field)
         (when-let [resolved (resolve env sym)]
           (when (:macro (meta resolved))
-            (let [expanded (apply resolved form env (rest form))]
-              [expanded true])))))))
+            (expand-clj resolved form env)))))))
 
 (defn binding-symbols
   "Names bound by a symbol or a Clojure destructuring form."
   [binding]
   (set (take-nth 2 (destructure [binding nil]))))
 
+(defn- parameter-symbols [params]
+  ;; Parameters are individual bindings. Destructuring the entire vector
+  ;; invents a temporary local even for a zero-argument function.
+  (mapcat binding-symbols (remove #{'&} params)))
+
 (defn bind-locals
-  "Extend the compiler environment on either platform."
+  "Extend lexical scope for resolution and macro expansion. New JVM locals
+   support membership tests only. The host has not analyzed their initializers
+   and cannot supply Compiler$LocalBinding descriptors here."
   [env syms]
   (if (:js-globals env)
     (update env :locals (fnil into {}) (map (fn [s] [s {:name s}])) syms)
@@ -128,7 +155,7 @@
                   env (if self (bind-locals env [self]) env)
                   arities (if (vector? (first tail)) [tail] tail)]
               (doseq [[params & body] arities]
-                (let [env' (bind-locals env (binding-symbols params))]
+                (let [env' (bind-locals env (parameter-symbols params))]
                   (doseq [x body] (scan env' x))))))
           (scan [env f]
             (cond
@@ -159,7 +186,7 @@
                             env' (bind-locals env fields)]
                         (doseq [[_ params & body] (filter seq? (rest f))]
                           (when (vector? params)
-                            (let [env'' (bind-locals env' (binding-symbols params))]
+                            (let [env'' (bind-locals env' (parameter-symbols params))]
                               (doseq [x body] (scan env'' x))))))
                       . (doseq [x (member-expressions f)] (scan env x))
                       (doseq [x f] (scan env x))))))
@@ -169,9 +196,18 @@
 
 ;; Structural equality ignores metadata visible to &form. A shared form
 ;; can also be expanded under different &env bindings during inversion.
+(defmacro ^:private occurrence-hash [form]
+  ;; Locked SCI contexts need not expose System. Source coordinates make
+  ;; cheap buckets there. Never structurally hash a form: even quoted data
+  ;; could be lazy. Collisions are resolved by identity on both platforms.
+  (if (resolve 'java.lang.System)
+    `(System/identityHashCode ~form)
+    `(let [m# (meta ~form)]
+       (hash [(:line m#) (:column m#)]))))
+
 (deftype ^:private Occurrence [form env]
   Object
-  (hashCode [_] (System/identityHashCode form))
+  (hashCode [_] (occurrence-hash form))
   (equals [_ other]
     (and (instance? Occurrence other)
          (identical? form (.-form ^Occurrence other))

@@ -217,3 +217,68 @@
                      :r (gensym) :e (gensym)}
                     '(let* [x 1 y (env-site)] y)))
       (is (= [true] @seen)))))
+
+(defmacro jvm-type [sym]
+  (when-let [^clojure.lang.Compiler$LocalBinding b (get &env sym)]
+    (when (.hasJavaClass b)
+      (.getName (.getJavaClass b)))))
+
+(defn- inspect-string [^String s]
+  [(jvm-type s) s])
+
+(deftest jvm-descriptors-belong-to-the-host-compiler
+  (let [^String outer "outer"]
+    (is (= "java.lang.String" (positions (jvm-type outer)))))
+  (doseq [[form locals] [['(let [^String s "x"] (jvm-type s)) '#{s}]
+                         ['(let [s "x"] (fn [] (jvm-type s))) '#{s}]
+                         ['(fn [s & more] (jvm-type s)) '#{s more}]]]
+    (binding [*ns* (the-ns 'is.simm.partial-cps.breakpoint-form-test)]
+      (let [failure (try
+                      (ioc/invert {:env {} :breakpoints async/breakpoints :r 'ok :e 'err} form)
+                      nil
+                      (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::ioc/macro-cast (:type (ex-data failure))))
+        (is (= 'jvm-type (:macro (ex-data failure))))
+        (is (= locals (:locals (ex-data failure))))
+        (is (instance? ClassCastException (some-> failure ex-cause)))))))
+
+(deftest host-helper-across-continuation-splits
+  (let [resume (atom nil)
+        park (fn [ok _] (reset! resume ok))
+        result (promise)
+        task (async/async
+              (let [s (async/await park)
+                    _ (async/await park)
+                    _ (async/await park)
+                    _ (async/await park)]
+                (inspect-string s)))]
+    (task #(deliver result %) #(deliver result %))
+    (doseq [v ["x" nil nil nil]]
+      (let [k @resume]
+        (reset! resume nil)
+        (is (not (realized? result)))
+        (k v)))
+    (is (= ["java.lang.String" "x"] (deref result 1000 :timeout)))))
+
+(defmacro fail-expansion [calls cause]
+  (swap! calls inc)
+  (throw cause))
+
+(deftest macro-errors-are-never-retried
+  (doseq [[env cause] [[{'x true} (ex-info "user error" {})]
+                       [{} (ClassCastException. "unrelated")]
+                       [{'x true} (ClassCastException. "with locals")]]]
+    (let [calls (atom 0)
+          failure (try (ioc/expand-macro (list `fail-expansion calls cause) env)
+                       (catch Exception e e))]
+      (is (identical? cause (if (= ::ioc/macro-cast (:type (ex-data failure)))
+                              (ex-cause failure)
+                              failure)))
+      (is (= 1 @calls)))))
+
+(deftest caching-does-not-force-quoted-data
+  (let [data (lazy-seq (throw (ex-info "realized quoted data" {})))
+        form (list 'quote data)]
+    (is (not (ioc/has-breakpoints? form {:env {} :breakpoints {}
+                                         :breakpoint-cache (atom {})})))
+    (is (not (realized? data)))))

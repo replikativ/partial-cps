@@ -216,6 +216,35 @@ Work with lazy, asynchronous data streams using transducers:
 
 ## Advanced Usage
 
+### Macros and lexical scope
+
+Pass the original body and the caller’s `&env` to `ioc/invert`. Expanding
+the whole tree first loses the scope of bindings introduced inside the body.
+A macro can test for a lexical binding with `(contains? &env sym)` on the JVM
+or `(contains? (:locals &env) sym)` in ClojureScript. Each initializer sees
+only the names already bound. Local names can shadow macros and breakpoints.
+
+**JVM compatibility.** Partial CPS knows the names of new locals before
+Clojure compiles their initializers. Their entries in `&env` are presence
+markers, even for hinted names. Do not depend on their values or inferred
+types to decide whether to emit a breakpoint. Some synchronous expressions
+that previously compiled because discovery missed a local can now fail
+during expansion. Put descriptor-dependent macros in an ordinary synchronous
+function outside the CPS body, with any required hints on its arguments.
+
+```clojure
+(defn inspect-string [^String s]
+  (my-jvm-macro s))
+
+(async
+  (let [s (await fetch-string)]
+    (inspect-string s)))
+```
+
+The helper must not suspend. A nested `fn` inside `async` is still inspected
+for illegal suspension. Macros should tolerate independent expansion by
+the CPS pass and the host compiler.
+
 ### Creating Custom Breakpoints
 
 Build your own control flow primitives:
@@ -238,13 +267,10 @@ Build your own control flow primitives:
      [& body]
      (let [r (gensym) e (gensym)
            params {:r r :e e :env &env :breakpoints breakpoints}
-           expanded (try
-                      (macroexpand-all (cons 'do body))
-                      (catch Exception e
-                        (throw e)))]
+           form (cons 'do body)]
        `(fn [~r ~e]
           (try
-            (loop [result# ~(invert params expanded)]
+            (loop [result# ~(ioc/invert params form)]
               (if (instance? is.simm.partial_cps.runtime.Thunk result#)
                 ;; If continuation returns a thunk, trampoline it
                 (recur ((.-f ^is.simm.partial_cps.runtime.Thunk result#)))
