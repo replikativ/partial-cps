@@ -73,6 +73,17 @@
       (or (contains? (:opaque-scopes ctx) resolved)
           (:partial-cps/scope (meta v))))))
 
+(defn- case-expressions [env form]
+  ;; Skip dispatch literals and the JVM hash table's keys.
+  (if (:js-globals env)
+    (let [[_ expr _keys values default] form]
+      (list* expr default values))
+    (let [[_ expr _shift _mask default table] form]
+      (list* expr default (map second (vals table))))))
+
+(defn- member-expressions [[_ target member & args]]
+  (cons target (if (seq? member) (rest member) args)))
+
 (defn assert-no-bare-breakpoints!
   "Reject suspension in an opaque closure, including macro-hidden sites.
   Macros marked :partial-cps/scope (or named in ctx :opaque-scopes) establish
@@ -125,13 +136,7 @@
                       catch (let [[_ _cls local & body] f
                                   env' (bind-locals env [local])]
                               (doseq [x body] (scan env' x)))
-                      case* (if (:js-globals env)
-                              (let [[_ expression _keys values default] f]
-                                (doseq [x (concat [expression default] values)] (scan env x)))
-                              (let [[_ expression _shift _mask default table] f]
-                                (scan env expression)
-                                (scan env default)
-                                (doseq [[_ [_constant expression]] table] (scan env expression))))
+                      case* (doseq [x (case-expressions env f)] (scan env x))
                       (reify* deftype*)
                       (let [fields (if (= head 'deftype*) (nth f 3) [])
                             env' (bind-locals env fields)]
@@ -139,12 +144,7 @@
                           (when (vector? params)
                             (let [env'' (bind-locals env' (binding-symbols params))]
                               (doseq [x body] (scan env'' x))))))
-                      . (let [[_ target & members] f]
-                          (scan env target)
-                          (doseq [member members]
-                            (if (seq? member)
-                              (doseq [arg (rest member)] (scan env arg))
-                              (when-not (symbol? member) (scan env member)))))
+                      . (doseq [x (member-expressions f)] (scan env x))
                       (doseq [x f] (scan env x))))))
               (map? f) (doseq [[k v] f] (scan env k) (scan env v))
               (coll? f) (doseq [x f] (scan env x))))]
@@ -169,38 +169,82 @@
           (when cache (swap! cache assoc key expanded))
           expanded)))))
 
+(defn add-env-syms [ctx syms]
+  ;; Discovery and inversion visit the same binding edges. Reuse the child
+  ;; environment so both see the same expansion for each source occurrence.
+  (let [cache (::local-envs ctx)]
+    (reduce (fn [{:keys [env] :as ctx} sym]
+              (let [key (when cache (Occurrence. sym env))
+                    child (or (when cache (get @cache key))
+                              (let [child (bind-locals env [sym])]
+                                (when cache (swap! cache assoc key child))
+                                child))]
+                (assoc ctx :env child)))
+            ctx syms)))
+
+(declare has-breakpoints?)
+
+(defn- binding-prefix
+  "Walk let* and loop* bindings up to the first suspension. Each initializer
+  sees the preceding names, and its own name enters scope only afterwards."
+  [ctx bindings]
+  (loop [ctx ctx i 0]
+    (if (or (= i (count bindings))
+            (has-breakpoints? (nth bindings (inc i)) ctx))
+      [ctx i]
+      (recur (add-env-syms ctx [(nth bindings i)]) (+ i 2)))))
+
+(defn- child-breakpoints? [form ctx]
+  (let [head (when (seq? form) (first form))]
+    (case head
+      (quote var clojure.core/import*) false
+
+      (let* loop*)
+      (let [[_ bindings & body] form
+            [bound i] (binding-prefix ctx bindings)
+            body-ctx (if (= head 'loop*) (dissoc bound :recur-target) bound)]
+        (or (< i (count bindings))
+            (some #(has-breakpoints? % body-ctx) body)))
+
+      letfn*
+      (let [[_ bindings & body] form
+            bound (add-env-syms ctx (take-nth 2 bindings))]
+        (doseq [init (take-nth 2 (rest bindings))]
+          (assert-no-bare-breakpoints! bound init))
+        (some #(has-breakpoints? % bound) body))
+
+      catch
+      (let [[_ _ local & body] form
+            bound (add-env-syms ctx [local])]
+        (some #(has-breakpoints? % bound) body))
+
+      (fn* deftype* reify*)
+      (do (assert-no-bare-breakpoints! ctx form) false)
+
+      case* (some #(has-breakpoints? % ctx) (case-expressions (:env ctx) form))
+      . (some #(has-breakpoints? % ctx) (member-expressions form))
+
+      (when (coll? form)
+        (some #(has-breakpoints? % ctx) form)))))
+
 (defn has-breakpoints?
   [form {:keys [breakpoints recur-target env expansion-cache breakpoint-cache] :as ctx}]
-  ;; Check breakpoint-cache first to avoid redundant sub-tree traversals.
-  ;; Cache key includes recur-target presence since it affects whether `recur` is a breakpoint.
   (let [cache-key (when breakpoint-cache [(Occurrence. form env) (some? recur-target)])]
     (if-let [cached (when cache-key (find @breakpoint-cache cache-key))]
       (val cached)
-      ;; A registered breakpoint is TERMINAL: match it on the ORIGINAL operator WITHOUT
-      ;; macroexpanding, so a breakpoint that is ALSO a macro (e.g. `cljs.core/await` on
-      ;; cljs >= 1.12) is never expanded (its expansion would fire the macro's own assert).
-      (if (and (seq? form) (symbol? (first form))
-               (contains? breakpoints (var-name env (first form))))
-        (do (when cache-key (swap! breakpoint-cache assoc cache-key true)) true)
-        (let [expanded (expansion form env expansion-cache)
-              form-to-check (if expanded (first expanded) form)
-              sym (when (seq? form-to-check) (first form-to-check))
-              resolved-sym (var-name env sym)
-              has-term? (contains? breakpoints resolved-sym)
-              result (cond
-                       has-term? true
-                       (and recur-target (= 'recur sym)) true
-                       (and expanded (not (identical? form form-to-check)))
-                       (has-breakpoints? form-to-check ctx)
-
-                       (= 'loop* sym)
-                       (some #(has-breakpoints? % (dissoc ctx :recur-target)) (rest form-to-check))
-
-                       (coll? form-to-check) (some #(has-breakpoints? % ctx) form-to-check)
-                       :else false)]
-          (when cache-key
-            (swap! breakpoint-cache assoc cache-key (boolean result)))
-          result)))))
+      (let [head (when (seq? form) (first form))
+            ;; A registered breakpoint can itself be a macro (cljs.core/await).
+            ;; Resolve it before asking the host compiler to expand it.
+            result (cond
+                     (and (symbol? head) (contains? breakpoints (var-name env head))) true
+                     (and recur-target (= 'recur head)) true
+                     :else
+                     (let [expanded (expansion form env expansion-cache)]
+                       (if (and expanded (not (identical? form (first expanded))))
+                         (has-breakpoints? (first expanded) ctx)
+                         (child-breakpoints? form ctx))))]
+        (when cache-key (swap! breakpoint-cache assoc cache-key (boolean result)))
+        result))))
 
 (defn can-inline?
   [form]
@@ -466,9 +510,6 @@
                                 #(then `[~@(map first syncs) ~async-binding ~@%])))]
                ~(invert-impl (assoc ctx :r cont) asn)))
       (then coll))))
-
-(defn add-env-syms [ctx syms]
-  (update ctx :env bind-locals syms))
 
 (defonce ^{:doc "Macro-time registry: fully qualified var symbol -> restorer and
   optional entry capture symbols. See
@@ -777,11 +818,10 @@
 
         let*
         (let [bindings-vec (first tail)
-              bindings-pairs (partition 2 bindings-vec)
-              [syncs [[sym asn] & others]] (split-with #(not (has-breakpoints? (second %) ctx)) bindings-pairs)
-              updated-ctx (add-env-syms ctx (map first syncs))]
-          `(let* [~@(mapcat identity syncs)]
-                 ~(if asn
+              [updated-ctx i] (binding-prefix ctx bindings-vec)
+              [[sym asn] & others] (partition 2 (subvec bindings-vec i))]
+          `(let* ~(subvec bindings-vec 0 i)
+                 ~(if sym
                     (let [suffix (invert-impl
                                   (add-env-syms (dissoc updated-ctx :sync-recur?) [sym])
                                   (if (seq others)
@@ -823,16 +863,16 @@
 
         loop*
         (let [[binds & body] tail
-              bind-names (->> binds (partition 2) (map first))]
+              bind-names (take-nth 2 binds)
+              [updated-ctx i] (binding-prefix ctx binds)]
           (cond
-            (has-breakpoints? binds ctx)
+            (< i (count binds))
             (invert-impl ctx `(let [~@binds]
                                 (loop [~@(interleave bind-names bind-names)]
                                   ~@body)))
 
-            (has-breakpoints? body (dissoc ctx :recur-target))
-            (let [recur-target (gensym "recur")
-                  updated-ctx (add-env-syms ctx bind-names)]
+            (some #(has-breakpoints? % (dissoc updated-ctx :recur-target)) body)
+            (let [recur-target (gensym "recur")]
               `(letfn* [~recur-target
                         ~(helper ctx (vec bind-names)
                                    ;; A bounce runs outside the original try.
@@ -968,6 +1008,7 @@
 (defn invert
   "CPS inversion with caching.
    Creates caches that persist across the entire inversion:
+   - local-envs: shares lexical extensions between discovery and lowering
    - expansion-cache: avoids re-expanding the same macros
    - breakpoint-cache: avoids re-traversing the same sub-trees in has-breakpoints?
    Also tags the env with ::in-cps-transform so macros can detect they are being
@@ -986,6 +1027,7 @@
         has-helpers? (volatile! false)
         ctx-with-cache (assoc ctx
                               ::has-helpers? has-helpers?
+                              ::local-envs (atom {})
                               :expansion-cache expansion-cache
                               :breakpoint-cache breakpoint-cache)
         ;; Tag the env so macros can detect CPS context and optimize their expansion.

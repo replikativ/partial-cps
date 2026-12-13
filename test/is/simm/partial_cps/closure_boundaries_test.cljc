@@ -3,8 +3,8 @@
   (:require #?(:clj [clojure.test :refer [deftest is]]
                :cljs [cljs.test :refer-macros [deftest is]])
             [is.simm.partial-cps.async :as a :refer [await]]
-            #?(:clj [is.simm.partial-cps.boundary-macros :refer [hidden-await]]))
-  #?(:cljs (:require-macros [is.simm.partial-cps.boundary-macros :refer [hidden-await rejection]])))
+            #?(:clj [is.simm.partial-cps.boundary-macros :refer [await-when-bound hidden-await rejection]]))
+  #?(:cljs (:require-macros [is.simm.partial-cps.boundary-macros :refer [await-when-bound hidden-await rejection]])))
 
 (defn ready [x] (fn [resolve _reject] (resolve x)))
 
@@ -51,3 +51,33 @@
             (rejection (mapv (fn [x] (await x)) []))))
      (is (= :is.simm.partial-cps.ioc/unsupported-suspension
             (rejection (mapv (fn [x] (hidden-await x)) []))))))
+
+(deftest macro-effects-follow-sequential-binding-scope
+  (is (= :body (immediate (a/async (let [x :body] (await-when-bound x (ready x)))))))
+  (is (= [:unbound 2 3 :unbound]
+         (immediate
+          (a/async
+           [(let [x (await-when-bound x (ready :wrong))] x)
+            (let [x 1 y (await-when-bound x (ready (inc x)))] y)
+            (let [[x] [2] y (await-when-bound x (ready (inc x)))] y)
+            (await-when-bound x (ready :wrong))]))))
+  (is (= 3 (immediate (a/async (let [x (await (ready 2))]
+                                 (await-when-bound x (ready (inc x)))))))))
+
+(deftest macro-effects-follow-loop-and-handler-scope
+  (is (= 2 (immediate (a/async (loop [x 0]
+                                 (if (< x 2)
+                                   (recur (await-when-bound x (ready (inc x))))
+                                   x))))))
+  (is (= 3 (immediate (a/async (loop [x 2 y (await-when-bound x (ready (inc x)))] y)))))
+  (is (= :caught (immediate (a/async
+                             (try (throw (ex-info "expected" {}))
+                                  (catch #?(:clj Exception :cljs :default) err
+                                    (await-when-bound err (ready :caught))))))))
+  (is (= 4 (immediate (a/async (letfn [(f [n] (inc n))]
+                                 (await-when-bound f (ready (f 3)))))))))
+
+(deftest scope-dependent-suspension-in-a-callback-is-rejected
+  (is (= :is.simm.partial-cps.ioc/unsupported-suspension
+         (rejection (fn [x] (await-when-bound x (ready x))))))
+  (is (nil? (rejection (fn [y] (await-when-bound x (ready y)))))))

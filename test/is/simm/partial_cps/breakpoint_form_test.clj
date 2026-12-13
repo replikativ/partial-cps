@@ -203,3 +203,17 @@
       (is (not (ioc/has-breakpoints? form (assoc ctx :env {}))))
       (is (ioc/has-breakpoints? form (assoc ctx :env {'x {}})))
       (is (not (ioc/has-breakpoints? form (assoc ctx :env {})))))))
+
+(deftest discovery-and-lowering-share-the-bound-macro-expansion
+  (binding [*ns* (the-ns 'is.simm.partial-cps.breakpoint-form-test)]
+    (let [seen (atom [])
+          expand ioc/expand-macro]
+      (with-redefs [ioc/expand-macro
+                    (fn [form env]
+                      (when (= '(env-site) form)
+                        (swap! seen conj (contains? env 'x)))
+                      (expand form env))]
+        (ioc/invert {:env {} :breakpoints {`here `here-handler}
+                     :r (gensym) :e (gensym)}
+                    '(let* [x 1 y (env-site)] y)))
+      (is (= [true] @seen)))))
