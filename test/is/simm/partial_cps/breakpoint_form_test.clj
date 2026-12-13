@@ -182,3 +182,24 @@
                             (finally (swap! events conj :cleanup))))]
                 [(body identity #(throw %)) @events]))]
     (is (= [:caught [:operand :cleanup]] (run false) (run true)))))
+
+(defmacro conditional-site []
+  (if (:suspend (meta &form))
+    (with-meta `(here) {:line 42 :column 7})
+    :plain))
+
+(deftest equal-forms-can-expand-to-different-effects
+  (is (= [42 7] (positions (conditional-site) ^:suspend (conditional-site))))
+  (is (= :plain (positions ^:suspend (conditional-site) (conditional-site)))))
+
+(defmacro env-site []
+  (if (contains? &env 'x) `(here) :plain))
+
+(deftest reused-form-is-analyzed-in-its-lexical-environment
+  (binding [*ns* (the-ns 'is.simm.partial-cps.breakpoint-form-test)]
+    (let [form '(env-site)
+          ctx {:breakpoints {`here `here-handler}
+               :expansion-cache (atom {}) :breakpoint-cache (atom {})}]
+      (is (not (ioc/has-breakpoints? form (assoc ctx :env {}))))
+      (is (ioc/has-breakpoints? form (assoc ctx :env {'x {}})))
+      (is (not (ioc/has-breakpoints? form (assoc ctx :env {})))))))
