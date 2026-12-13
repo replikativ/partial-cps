@@ -150,48 +150,54 @@
               (coll? f) (doseq [x f] (scan env x))))]
     (scan env outer)))
 
+;; Structural equality ignores metadata visible to &form. A shared form
+;; can also be expanded under different &env bindings during inversion.
+(deftype ^:private Occurrence [form env]
+  Object
+  (hashCode [_] (System/identityHashCode form))
+  (equals [_ other]
+    (and (instance? Occurrence other)
+         (identical? form (.-form ^Occurrence other))
+         (identical? env (.-env ^Occurrence other)))))
+
+(defn- expansion [form env cache]
+  (when (seq? form)
+    (let [key (when cache (Occurrence. form env))]
+      (if-let [entry (when cache (find @cache key))]
+        (val entry)
+        (when-let [expanded (expand-macro form env)]
+          (when cache (swap! cache assoc key expanded))
+          expanded)))))
+
 (defn has-breakpoints?
   [form {:keys [breakpoints recur-target env expansion-cache breakpoint-cache] :as ctx}]
   ;; Check breakpoint-cache first to avoid redundant sub-tree traversals.
   ;; Cache key includes recur-target presence since it affects whether `recur` is a breakpoint.
-  (let [cache-key (when breakpoint-cache [form (some? recur-target)])]
-    (if-let [cached-result (when cache-key (get @breakpoint-cache cache-key))]
-      cached-result
+  (let [cache-key (when breakpoint-cache [(Occurrence. form env) (some? recur-target)])]
+    (if-let [cached (when cache-key (find @breakpoint-cache cache-key))]
+      (val cached)
       ;; A registered breakpoint is TERMINAL: match it on the ORIGINAL operator WITHOUT
       ;; macroexpanding, so a breakpoint that is ALSO a macro (e.g. `cljs.core/await` on
       ;; cljs >= 1.12) is never expanded (its expansion would fire the macro's own assert).
       (if (and (seq? form) (symbol? (first form))
                (contains? breakpoints (var-name env (first form))))
         (do (when cache-key (swap! breakpoint-cache assoc cache-key true)) true)
-        (let [[form-to-check ctx'] (if-let [cached (when expansion-cache (get @expansion-cache form))]
-                                     [cached ctx]
-                                    ;; Not in cache, try to expand
-                                     (if-let [[expanded _] (expand-macro form env)]
-                                       (do
-                                         (when expansion-cache
-                                           (swap! expansion-cache assoc form expanded))
-                                        ;; Recursively check the expansion
-                                         [expanded ctx])
-                                      ;; Not a macro, use form as-is
-                                       [form ctx]))
+        (let [expanded (expansion form env expansion-cache)
+              form-to-check (if expanded (first expanded) form)
               sym (when (seq? form-to-check) (first form-to-check))
               resolved-sym (var-name env sym)
               has-term? (contains? breakpoints resolved-sym)
               result (cond
                        has-term? true
-
                        (and recur-target (= 'recur sym)) true
+                       (and expanded (not (identical? form form-to-check)))
+                       (has-breakpoints? form-to-check ctx)
 
-                     ;; If we just expanded this form and it's different, recurse to check the expansion
-                       (and (not= form form-to-check) (not has-term?))
-                       (has-breakpoints? form-to-check ctx')
+                       (= 'loop* sym)
+                       (some #(has-breakpoints? % (dissoc ctx :recur-target)) (rest form-to-check))
 
-                       (= 'loop* sym) (some #(has-breakpoints? % (dissoc ctx' :recur-target)) (rest form-to-check))
-
-                       (coll? form-to-check) (some #(has-breakpoints? % ctx') form-to-check)
-
+                       (coll? form-to-check) (some #(has-breakpoints? % ctx) form-to-check)
                        :else false)]
-        ;; Cache the result for this form
           (when cache-key
             (swap! breakpoint-cache assoc cache-key (boolean result)))
           result)))))
@@ -652,12 +658,12 @@
         "with-redefs" (contains? #{nil "cljs.core"} n)
         false))))
 
-(defn- initializer-form [{:keys [env breakpoints]} form]
+(defn- initializer-form [{:keys [env breakpoints expansion-cache] :as ctx} form]
   (let [head (when (seq? form) (first form))]
     (if (and (not (binding-operator? head))
              (not (contains? breakpoints (var-name env head)))
              (macro-operator? env head))
-      (recur {:env env :breakpoints breakpoints} (first (expand-macro form env)))
+      (recur ctx (first (expansion form env expansion-cache)))
       form)))
 
 (defn- direct-invocation? [{:keys [env breakpoints]} form]
@@ -724,11 +730,7 @@
       ;; dispatched to its handler (the breakpoint clause below), NOT macroexpanded.
       (and (not (contains? breakpoints (var-name env head)))
            (macro-operator? env head))
-      (recur ctx
-             (apply (if (:js-globals env)
-                      (resolve (:name (resolve-macro-var-cljs env head)))
-                      (resolve env head))
-                    form env tail))
+      (recur ctx (first (expansion form env (:expansion-cache ctx))))
 
       (special-operator? head)
       (case head
