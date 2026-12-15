@@ -2,7 +2,8 @@
   (:refer-clojure :exclude [await])
   (:require [clojure.test :refer [deftest testing is run-tests]]
             [is.simm.partial-cps.runtime :as runtime]
-            [is.simm.partial-cps.async :refer [await async *in-trampoline*]]))
+            [is.simm.partial-cps.ioc :as ioc]
+            [is.simm.partial-cps.async :as async :refer [await async *in-trampoline*]]))
 
 ;; Test helpers for Clojure (JVM)
 (defn future-delay
@@ -642,3 +643,176 @@
 
 (defn run-all-tests []
   (run-tests 'is.simm.partial-cps-test))
+;; -----------------------------------------------------------------------------
+;; The trampoline flag belongs to a thread
+;; -----------------------------------------------------------------------------
+
+(deftest a-callback-from-a-thread-that-conveys-bindings-keeps-its-continuation
+  ;; `future` (like agents and core.async go blocks) conveys the dynamic
+  ;; bindings of the thread that created it, the trampoline flag included. A
+  ;; callback arriving there used to believe it was inside the creator's
+  ;; trampoline, returned the Thunk of the `recur` to the future, and the loop
+  ;; was never continued.
+  (let [p (promise)]
+    ((async
+      (loop [i 0 sum 0]
+        (if (< i 5)
+          (recur (inc i)
+                 (+ sum (await (fn [resolve _raise]
+                                 (future (Thread/sleep 2) (resolve i))
+                                 nil))))
+          sum)))
+     #(deliver p [:ok %])
+     #(deliver p [:error %]))
+    (is (= [:ok 10] (deref p 5000 ::lost)))))
+
+(deftest bindings-restored-later-on-the-same-thread-do-not-fake-a-trampoline
+  ;; The flag can come back to the very thread that bound it, after its
+  ;; trampoline has unwound: a single-threaded executor running `bound-fn`s,
+  ;; a go block resumed on the dispatch thread that created it. A flag that
+  ;; only names its thread is believed there, and the Thunk is lost.
+  (let [executor (java.util.concurrent.Executors/newSingleThreadExecutor)
+        p (promise)]
+    (try
+      (.submit executor
+               ^Runnable
+               (fn []
+                 ((async
+                   (loop [i 0 sum 0]
+                     (if (< i 3)
+                       (recur (inc i)
+                              (+ sum (await (fn [resolve _raise]
+                                              ;; resume later, on this same thread,
+                                              ;; under the bindings of right now
+                                              (.submit executor ^Runnable (bound-fn* #(resolve i)))
+                                              nil))))
+                       sum)))
+                  #(deliver p [:ok %])
+                  #(deliver p [:error %]))))
+      (is (= [:ok 3] (deref p 5000 ::lost)))
+      (finally (.shutdownNow executor)))))
+
+;; A var bound from outside by whoever resumes a continuation (an execution
+;; context: which world) combined with lexical state a binding form changes
+;; (its scope). Restoring the saved value would pull a continuation resumed
+;; in another world back into the one the form was entered in.
+(def ^:dynamic *world* {:world :root :scope :outer})
+
+(defn keep-world
+  "A form that changed only the scope keeps the resuming world; a form that
+  switched worlds goes back to the one it left."
+  [saved current entered]
+  (if (= (:world saved) (:world entered))
+    (assoc current :scope (:scope saved))
+    saved))
+
+(ioc/register-binding-restorer! `*world* `keep-world)
+
+(deftest test-binding-restorer-keeps-the-resuming-world
+  (testing "leaving a binding form restores what the form changed, not the world"
+    (let [k (promise)
+          result (promise)]
+      ((async
+        (do (binding [*world* (assoc *world* :scope :inner)]
+              (await (fn [resolve _] (deliver k resolve))))
+            *world*))
+       #(deliver result %)
+       #(deliver result %))
+      ;; resume in another world, as a fork of the suspended continuation
+      (binding [*world* {:world :fork :scope :inner}
+                *in-trampoline* false]
+        (@k nil))
+      (is (= {:world :fork :scope :outer} (deref result 1000 :timeout))))))
+
+(deftest test-binding-without-restorer-restores-the-saved-value
+  (let [k (promise)
+        result (promise)]
+    ((async
+      (do (binding [*test-var* :inner]
+            (await (fn [resolve _] (deliver k resolve))))
+          *test-var*))
+     #(deliver result %)
+     #(deliver result %))
+    (binding [*test-var* :elsewhere
+              *in-trampoline* false]
+      (@k nil))
+    (is (= :outer (deref result 1000 :timeout)))))
+
+(deftest test-binding-restorer-sees-a-world-switch
+  (testing "a form that switched worlds returns to the world it left"
+    (let [k (promise)
+          result (promise)]
+      ((async
+        (do (binding [*world* {:world :other :scope :other}]
+              (await (fn [resolve _] (deliver k resolve))))
+            *world*))
+       #(deliver result %)
+       #(deliver result %))
+      (binding [*world* {:world :other :scope :other}
+                *in-trampoline* false]
+        (@k nil))
+      (is (= {:world :root :scope :outer} (deref result 1000 :timeout))))))
+
+(def ^:dynamic *path* [])
+
+(deftest test-binding-restored-across-loop-iterations
+  (testing "a binding form in a loop body does not leak into the next iteration
+            when its continuation returns the recur's Thunk to a trampoline"
+    (let [result (blocking-test
+                  (async
+                   (loop [i 0 seen []]
+                     (if (= i 3)
+                       seen
+                       (recur (inc i)
+                              (conj seen (binding [*path* (conj *path* i)]
+                                           (await (future-delay 5 *path*))))))))
+                  2000)]
+      (is (= [[0] [1] [2]] result)))))
+
+;; -----------------------------------------------------------------------------
+;; A trampoline activation is balanced
+;; -----------------------------------------------------------------------------
+
+(deftest an-activation-leaves-the-thread-as-it-found-it
+  (let [outside (Object.)]
+    (testing "a normal return, a throw, and nested activations"
+      (async/with-trampoline
+        (let [mine *in-trampoline*]
+          (is (runtime/owns-trampoline? mine))
+          (async/with-trampoline
+            (is (not (runtime/owns-trampoline? mine)) "the inner one runs")
+            (is (runtime/owns-trampoline? *in-trampoline*)))
+          (is (runtime/owns-trampoline? mine) "the outer one runs again")
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (async/with-trampoline (throw (ex-info "inner" {})))))
+          (is (runtime/owns-trampoline? mine) "after a throw too"))))
+    (is (not (runtime/owns-trampoline? outside)))
+    (is (not (async/in-trampoline?)) "no activation is left behind")))
+
+(deftest call-in-trampoline-hands-out-only-its-own-token
+  (async/with-trampoline
+    (let [outer *in-trampoline*
+          seen (runtime/call-in-trampoline
+                (fn [token]
+                  {:fresh? (and (some? token) (not (identical? token outer)))
+                   :owns? (runtime/owns-trampoline? token)}))]
+      (is (= {:fresh? true :owns? true} seen))
+      (is (runtime/owns-trampoline? outer) "the outer activation is restored"))))
+
+(deftest binding-discovery-preserves-with-redefs
+  (let [task (async
+              [(with-redefs [*test-var* :inner]
+                 (await (fn [ok _] (ok *test-var*))))
+               *test-var*])]
+    (is (= [:inner :outer] (task identity #(throw %))))
+    (is (= :outer *test-var*))))
+
+(deftest local-calls-are-not-binding-or-catch-clauses
+  (let [task (async (let [catch vector
+                          binding vector
+                          ready (fn [v] (fn [ok _] (ok v)))]
+                      [(catch (await (ready 2)))
+                       (binding :a (await (ready 3)))
+                       (try (throw (ex-info "expected" {}))
+                            (catch Exception err (catch (await (ready (ex-message err))))))]))]
+    (is (= [[2] [:a 3] ["expected"]] (task identity #(throw %))))))

@@ -2,8 +2,8 @@
   "JVM side of the dual-mode foundation: async+sync honors sync? at runtime
    on BOTH platforms (literal sync? prunes the untaken arm at compile time),
    the CPS arm's continuations are multi-shot plain closures, the direct
-   emitter is hygienic (aliased/qualified await erases; colliding shadowing
-   rejected; closures opaque; quotes untouched), and `all`/`async-expr?`
+   emitter is hygienic (aliased/qualified await erases; local shadowing
+   respected; closures opaque; quotes untouched), and `all`/`async-expr?`
    behave."
   (:require [clojure.test :refer [deftest is testing]]
             [is.simm.partial-cps.async :as pa :refer [async async+sync all async-expr? await]]))
@@ -56,18 +56,15 @@
   (testing "await inside a threading macro strips (macroexpansion parity)"
     (is (= 43 (async+sync true (-> (await (async 42)) inc))))))
 
-(deftest shadowing-rejected
-  (testing "shadowing that COLLIDES with an in-scope breakpoint fails at
-            compile time (the async arm would still treat the call as a
-            suspension point)"
-    (is (thrown? Exception
-                 (eval '(is.simm.partial-cps.async/async+sync true
-                                                              (let [await inc]
-                                                                (is.simm.partial-cps.async/await 1)))))))
-  (testing "shadowing that does NOT collide (await resolves elsewhere, e.g.
-            clojure.core/await) is site-free: emitted verbatim and correct"
-    (is (= 2 (eval '(is.simm.partial-cps.async/async+sync true
-                                                          (let [await inc] (await 1))))))))
+(deftest lexical-shadowing
+  (let [f (fn [sync?]
+            (async+sync sync?
+                        (let [await inc]
+                          (await (pa/await (async 41))))))
+        result (atom nil)]
+    (is (= 42 (f true)))
+    ((f false) #(reset! result %) #(reset! result %))
+    (is (= 42 @result))))
 
 (deftest closures-are-opaque
   (testing "a bare breakpoint inside a fn literal is a compile-time error in
@@ -105,19 +102,16 @@
                                    :db/add :add
                                    :db/retract :retract
                                    :other)))))
-  (testing "a catch binding shadowing await is fine while unused (site-free,
-            verbatim) …"
-    (is (= 1 (eval '(is.simm.partial-cps.async/async+sync true
-                                                          (try (is.simm.partial-cps.async/await
-                                                                (is.simm.partial-cps.async/async 1))
-                                                               (catch Exception await 2)))))))
-  (testing "…but rejected when the shadowed name is called as a breakpoint"
-    (is (thrown? Exception
-                 (eval '(is.simm.partial-cps.async/async+sync true
-                                                              (try (is.simm.partial-cps.async/async 1)
-                                                                   (catch Exception await
-                                                                     (is.simm.partial-cps.async/await
-                                                                      (is.simm.partial-cps.async/async 2))))))))))
+  (testing "a local catch name leaves a qualified breakpoint available"
+    (let [f (fn [sync?]
+              (async+sync sync?
+                          (try (throw (Exception. "boom"))
+                               (catch Exception await
+                                 (pa/await (async (ex-message await)))))))
+          result (atom nil)]
+      (is (= "boom" (f true)))
+      ((f false) #(reset! result %) #(reset! result %))
+      (is (= "boom" @result)))))
 
 (deftest all-on-jvm
   (testing "empty input resolves []"

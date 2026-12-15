@@ -2,11 +2,16 @@
 
 <p align="center">
 <a href="https://clojurians.slack.com/archives/C09622F337D"><img src="https://badgen.net/badge/-/slack?icon=slack&label"/></a>
-<a href="https://clojars.org/is.simm/partial-cps"><img src="https://img.shields.io/clojars/v/is.simm/partial-cps.svg"/></a>
-<a href="https://circleci.com/gh/simm-is/partial-cps"><img src="https://circleci.com/gh/simm-is/partial-cps.svg?style=shield"/></a>
-<a href="https://github.com/simm-is/partial-cps/tree/main"><img src="https://img.shields.io/github/last-commit/simm-is/partial-cps/main"/></a>
-<a href="https://cljdoc.org/d/is.simm/partial-cps"><img src="https://badgen.net/badge/cljdoc/partial-cps/blue"/></a>
+<a href="https://clojars.org/org.replikativ/partial-cps"><img src="https://img.shields.io/clojars/v/org.replikativ/partial-cps.svg"/></a>
+<a href="https://circleci.com/gh/replikativ/partial-cps"><img src="https://circleci.com/gh/replikativ/partial-cps.svg?style=shield"/></a>
+<a href="https://github.com/replikativ/partial-cps/tree/main"><img src="https://img.shields.io/github/last-commit/replikativ/partial-cps/main"/></a>
+<a href="https://cljdoc.org/d/org.replikativ/partial-cps"><img src="https://badgen.net/badge/cljdoc/partial-cps/blue"/></a>
 </p>
+
+> partial-cps moved here from `simm-is/partial-cps` (the old URL redirects).
+> Releases are now published as `org.replikativ/partial-cps`; those up to
+> 0.1.66 are under `is.simm/partial-cps`. The namespaces stay
+> `is.simm.partial-cps.*`.
 
 A lightweight Clojure/ClojureScript library for [continuation-passing style](https://en.wikipedia.org/wiki/Continuation-passing_style) (CPS) transformations derived from [await-cps](https://github.com/mszajna/await-cps). The CPS transform rewrites code similarly to manual callback rewriting by providing a callback (continuation) to a user specified handler only where necessary (at a user-specified breakpoint). Compared to full CPS which transforms all code expressions, this approach leaves the remaining code synchronous and therefore retains readability compared to the transformations in [pulley](https://github.com/positronic-solutions/pulley.cps), [anglican](https://github.com/probprog/anglican/blob/master/src/anglican/trap.cljc), [core.async](https://github.com/clojure/core.async) or [cloroutine](https://github.com/leonoel/cloroutine). Nonetheless the benefits of CPS transforms are not reduced by the partial approach. The breakpoints and continuations still lend themselves to an effect handling perspective, where different types of effects (or alternatively monads) can be implemented as handlers for specific breakpoints.
 
@@ -27,11 +32,11 @@ The transformed code is also usually faster than more invasive transforms (ANF, 
 
 Add to your dependencies:
 
-[![Clojars Project](http://clojars.org/is.simm/partial-cps/latest-version.svg)](http://clojars.org/is.simm/partial-cps)
+[![Clojars Project](http://clojars.org/org.replikativ/partial-cps/latest-version.svg)](http://clojars.org/org.replikativ/partial-cps)
 
 ```clojure
 ;; deps.edn
-{:deps {is.simm/partial-cps {:mvn/version "LATEST"}}}
+{:deps {org.replikativ/partial-cps {:mvn/version "LATEST"}}}
 ```
 
 ## Usage
@@ -53,6 +58,28 @@ Add to your dependencies:
  (fn [result] (println "Success:" result))
  (fn [error] (println "Error:" error)))
 ```
+
+### One algorithm with synchronous and asynchronous reads
+
+With `is.simm.partial-cps.async` aliased as `pa`, pass the mode through to the
+read operation. On both the JVM and ClojureScript, a literal boolean selects
+one arm at compile time. A runtime flag selects the arm on each call.
+
+```clojure
+(defn read-count [read-page key sync?]
+  (pa/async+sync sync?
+    (count (pa/await (read-page key sync?)))))
+```
+
+For `true`, the read must return the page directly. The direct arm removes
+`await` and cannot block on asynchronous storage. For `false`, the read and
+`read-count` both return CPS expressions. Use `pa/async-expr?` to recognize
+expressions marked by this library.
+
+For independent reads, `(pa/await (pa/all reads))` gathers results in input
+order. Each input starts in turn and runs until it suspends or finishes.
+Only the first completion of each input counts. The first failure rejects
+the gather. Other reads continue, so batch large inputs to bound concurrency.
 
 ### Error Handling
 
@@ -211,6 +238,35 @@ Work with lazy, asynchronous data streams using transducers:
 
 ## Advanced Usage
 
+### Macros and lexical scope
+
+Pass the original body and the caller’s `&env` to `ioc/invert`. Expanding
+the whole tree first loses the scope of bindings introduced inside the body.
+A macro can test for a lexical binding with `(contains? &env sym)` on the JVM
+or `(contains? (:locals &env) sym)` in ClojureScript. Each initializer sees
+only the names already bound. Local names can shadow macros and breakpoints.
+
+**JVM compatibility.** Partial CPS knows the names of new locals before
+Clojure compiles their initializers. Their entries in `&env` are presence
+markers, even for hinted names. Do not depend on their values or inferred
+types to decide whether to emit a breakpoint. Some synchronous expressions
+that previously compiled because discovery missed a local can now fail
+during expansion. Put descriptor-dependent macros in an ordinary synchronous
+function outside the CPS body, with any required hints on its arguments.
+
+```clojure
+(defn inspect-string [^String s]
+  (my-jvm-macro s))
+
+(async
+  (let [s (await fetch-string)]
+    (inspect-string s)))
+```
+
+The helper must not suspend. A nested `fn` inside `async` is still inspected
+for illegal suspension. Macros should tolerate independent expansion by
+the CPS pass and the host compiler.
+
 ### Creating Custom Breakpoints
 
 Build your own control flow primitives:
@@ -233,13 +289,10 @@ Build your own control flow primitives:
      [& body]
      (let [r (gensym) e (gensym)
            params {:r r :e e :env &env :breakpoints breakpoints}
-           expanded (try
-                      (macroexpand-all (cons 'do body))
-                      (catch Exception e
-                        (throw e)))]
+           form (cons 'do body)]
        `(fn [~r ~e]
           (try
-            (loop [result# ~(invert params expanded)]
+            (loop [result# ~(ioc/invert params form)]
               (if (instance? is.simm.partial_cps.runtime.Thunk result#)
                 ;; If continuation returns a thunk, trampoline it
                 (recur ((.-f ^is.simm.partial_cps.runtime.Thunk result#)))
@@ -384,6 +437,31 @@ Areas of interest:
 - Performance optimizations
 - Documentation and examples
 - Integration with more async libraries
+
+## Suspension boundaries
+
+See [SUSPENSION.md](SUSPENSION.md) for function-scope diagnostics, native
+iteration macros, and explicit asynchronous sequence processing.
+
+## JVM class-file name limit
+
+Large resumable functions can hit `java.io.IOException: File name too long`
+when exporting class files (including AOT compilation). Clojure includes the
+names of enclosing closures in nested closure class names; CPS transformation
+can expose this limit. The threshold depends on nesting, namespace and function
+names, and the filesystem. Successful REPL evaluation does not guarantee that
+class-file export will succeed.
+
+If this occurs, split the function into smaller, separately transformed async
+or spin helpers, composing them through the usual await/effect API. Moving an
+unchanged nested function into another local closure may retain the same naming
+problem; shortening names only postpones it.
+
+This is tracked upstream as [CLJ-1852](https://ask.clojure.org/index.php/3824/clojure-generated-class-names-length-exceed-file-system-limit).
+Clojure maintainers discussed using a fallback naming strategy when the current
+strategy fails, and in April 2024 listed it for consideration in 1.13. This is
+not a released fix or a guaranteed release commitment. We currently use stock
+Clojure and recommend splitting affected functions.
 
 ## License
 

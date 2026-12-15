@@ -2,14 +2,17 @@
   (:refer-clojure :exclude [await])
   (:require [is.simm.partial-cps.runtime :as runtime]
             #?(:clj [is.simm.partial-cps.ioc :as ioc :refer [has-breakpoints? invert]]))
-  #?(:cljs (:require-macros [is.simm.partial-cps.async :refer [async async+sync]])))
+  #?(:cljs (:require-macros [is.simm.partial-cps.async :refer [async async+sync with-trampoline]])))
 
 (defn await
   "Awaits the asynchronous execution of continuation-passing style function
    async-cb, applying it to args and two extra callback functions: resolve and
    raise. cps-fn is expected to eventually either call resolve with the result,
-   call raise with the exception or just throw in the calling thread. The
-   return value of cps-fn is ignored. Effectively returns the value passed to
+   call raise with the exception or just throw in the calling thread. A
+   cps-fn that calls resolve or raise SYNCHRONOUSLY, on the calling thread,
+   must return what that call returned: inside a loop it is the Thunk of the
+   `recur`, and the trampoline that called cps-fn is the one to force it. The
+   return value of a cps-fn that completes later is ignored. Effectively returns the value passed to
    resolve or throws the exception passed to raise (or thrown) but does not
    block the calling tread.
 
@@ -19,7 +22,35 @@
   [async-cb]
   (throw (ex-info "await called outside of asynchronous scope" {:async-cb async-cb})))
 
-(def ^:dynamic *in-trampoline* false)
+(def ^:dynamic *in-trampoline*
+  "The token of the trampoline activation the current continuation runs in, or
+   false. Read it through `in-trampoline?`, start a trampoline with
+   `with-trampoline`. Binding it to false forces a fresh trampoline."
+  false)
+
+(defn in-trampoline?
+  "True when a trampoline is running on this thread that will force the Thunk
+   the current continuation returns. See `runtime/owns-trampoline?` for why the
+   flag alone does not say so."
+  []
+  (runtime/owns-trampoline? *in-trampoline*))
+
+#?(:clj
+   (defmacro with-trampoline
+     "Evaluate `body` as a new trampoline activation and force the Thunks it
+      returns. For code that starts trampolines of its own; `async` and
+      `invoke-continuation` already do."
+     [& body]
+     `(runtime/call-in-trampoline
+       (fn [token#]
+         (binding [*in-trampoline* token#]
+           ;; The initial segment creates its closures outside the loop.
+           ;; CLJS emits per-iteration closure wrappers inside loop bindings.
+           (let [initial# (do ~@body)]
+             (loop [result# initial#]
+               (if (runtime/thunk? result#)
+                 (recur (runtime/force-thunk result#))
+                 result#))))))))
 
 (defn invoke-continuation
   "Invoke a CPS continuation, handling Thunk returns via trampoline.
@@ -36,18 +67,17 @@
   [cont-fn & args]
   (let [result (apply cont-fn args)]
     (if (runtime/thunk? result)
-      (if *in-trampoline*
+      (if (in-trampoline?)
         result  ; Already in trampoline, return Thunk
         ;; Not in trampoline, execute it
-        (binding [*in-trampoline* true]
-          (loop [r result]
-            (if (runtime/thunk? r)
-              (recur (runtime/force-thunk r))
-              r))))
+        (with-trampoline result))
       result)))
 
-(defn await-handler
+(defn ^:is.simm.partial-cps.ioc/eager-arguments await-handler
   "Provides effect handler code for await.
+
+  :is.simm.partial-cps.ioc/eager-arguments opts this function-style handler
+  into argument evaluation before registered scope data is captured.
 
   Receives ctx map containing:
   - :env - macro expansion environment (&env)
@@ -66,14 +96,9 @@
       ;; skip that pass → linear compile. (Semantically identical here.)
       `(let [safe-r# (fn [v#]
                        (try
-                         (if *in-trampoline*
+                         (if (in-trampoline?)
                            (~r v#)
-                           (binding [*in-trampoline* true]
-                             (loop [result# (~r v#)]
-                               (if (runtime/thunk? result#)
-                                  ;; If continuation returns a thunk, trampoline it
-                                 (recur (runtime/force-thunk result#))
-                                 result#))))
+                           (with-trampoline (~r v#)))
                          (catch ~(if (:js-globals env) :default `Throwable) t# (~e t#))))]
          (~(first args) safe-r# ~e)))))
 
@@ -98,10 +123,10 @@
    clj: metadata (async exprs are rarely hot on the JVM)."
   [x]
   #?(:clj  (boolean (and (fn? x) (:is.simm.partial-cps/async (meta x))))
-     :cljs (boolean (and (fn? x) (true? (.-partial_cps_async_expr x))))))
+     :cljs (boolean (and (fn? x) (true? (.-partial_cps_async_expr ^js x))))))
 
 #?(:clj
-   (defmacro async
+   (defmacro ^{:partial-cps/scope true} async
      "Defines a function that takes a successful and exceptional continuation,
    and runs the body, suspending execution whenever any of the breakpoints (await) is
    encountered, and eventually calling one of the continuations with the
@@ -110,23 +135,16 @@
    A call of the form (breakpoint args..) is forwarded to the corresponding handler
    (handler succ exc args..), which is expected to eventually call either succ
    with the value or exc with exception to substitute the original call result
-   and resuming the execution.
-
-   The returned fn is marked so `async-expr?` can identify it."
+   and resuming the execution."
      [& body]
      (let [r (gensym) e (gensym)
            params {:r r :e e :env &env :breakpoints breakpoints}
            form (cons 'do body)
            fn-form `(fn [~r ~e]
                       (try
-                        (if *in-trampoline*
+                        (if (in-trampoline?)
                           ~(invert params form)
-                          (binding [*in-trampoline* true]
-                            (loop [result# ~(invert params form)]
-                              (if (runtime/thunk? result#)
-                                ;; If continuation returns a thunk, trampoline it
-                                (recur (runtime/force-thunk result#))
-                                result#))))
+                          (with-trampoline ~(invert params form)))
                         (catch ~(if (:js-globals &env) :default `Throwable) t# (~e t#))))]
        (if (:js-globals &env)
          `(let [f# ~fn-form]
@@ -135,7 +153,7 @@
          `(with-meta ~fn-form {:is.simm.partial-cps/async true})))))
 
 #?(:clj
-   (defmacro async+sync
+   (defmacro ^{:partial-cps/scope true} async+sync
      "One body, two execution modes — the dual-mode foundation.
 
    Emits `(if sync? <direct-sync-form> (async body…))` on BOTH platforms —
@@ -156,9 +174,7 @@
    suspension point can survive into the sync arm and throw at runtime.
    The walk is env-threaded through binding forms, fn literals are opaque
    in BOTH arms (a bare await inside one is a compile-time error — wrap the
-   fn body in its own (async …) if it should produce an async expression),
-   and locals named await/async inside the body are rejected at compile
-   time (the async arm cannot resolve the shadowing)."
+   fn body in its own (async …) if it should produce an async expression)."
      [sync? & body]
      (let [form (cons 'do body)
            ctx {:breakpoints breakpoints :env &env}]
@@ -177,7 +193,7 @@
    returns, preserving the trampoline's sync-completion property. Rejects
    with the FIRST error; other branches keep running to completion (no
    cancellation — partial-cps has no cancellation primitive). Each expr is
-   invoked exactly once. Empty input resolves to []."
+   invoked exactly once. Only its first completion counts. Empty input resolves to []."
   [exprs]
   (let [exprs (vec exprs)
         n (count exprs)
@@ -189,23 +205,23 @@
                     rejected? (atom false)]
                 (loop [i 0]
                   (when (< i n)
-                    (let [t ((nth exprs i)
-                             (fn [v]
-                               (aset results i v)
-                               (when (and (zero? (swap! remaining dec))
-                                          (not @rejected?))
-                                 (invoke-continuation resolve (vec results))))
-                             (fn [err]
-                               (when (compare-and-set! rejected? false true)
-                                 (invoke-continuation reject err))))]
-                      ;; Drive this branch's Thunk chain NOW: when invoked
-                      ;; under an enclosing trampoline the branch RETURNS a
-                      ;; Thunk instead of forcing it (only one Thunk can
-                      ;; propagate to the enclosing loop), so `all` must run
-                      ;; each branch to its first real suspension itself.
-                      (loop [r t]
-                        (when (runtime/thunk? r)
-                          (recur (runtime/force-thunk r)))))
+                    (let [settled? (atom false)
+                          succeed (fn [v]
+                                    (when (compare-and-set! settled? false true)
+                                      (aset results i v)
+                                      (when (and (zero? (swap! remaining dec))
+                                                 (not @rejected?))
+                                        (invoke-continuation resolve (vec results)))))
+                          fail (fn [err]
+                                 (when (and (compare-and-set! settled? false true)
+                                            (compare-and-set! rejected? false true))
+                                   (invoke-continuation reject err)))]
+                      ;; Drive each branch to suspension before starting the next.
+                      (try
+                        (with-trampoline ((nth exprs i) succeed fail))
+                        (catch #?(:clj Throwable :cljs :default) err
+                          ;; Do not reinterpret errors from downstream continuations.
+                          (if @settled? (throw err) (with-trampoline (fail err))))))
                     (recur (inc i))))
                 nil)))]
     #?(:cljs (set! (.-partial_cps_async_expr f) true))

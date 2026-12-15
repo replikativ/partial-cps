@@ -28,6 +28,14 @@
   (testing "aliased await strips in the sync arm (hygiene)"
     (is (= 42 (async+sync true (pa/await (async 42)))))))
 
+(deftest lexical-shadowing
+  (let [f (fn [sync?]
+            (async+sync sync?
+                        (let [await inc]
+                          (await (pa/await (async 41))))))]
+    (is (= 42 (f true)))
+    (is (= 42 (resolve-now! (f false))))))
+
 (deftest all-warm-sync-completion
   (testing "all-warm all resolves BEFORE returning, in order"
     (is (= [1 2 3] (resolve-now! (all [(async 1) (async 2) (async 3)])))))
