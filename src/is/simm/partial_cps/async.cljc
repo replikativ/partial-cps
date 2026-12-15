@@ -1,8 +1,8 @@
 (ns is.simm.partial-cps.async
   (:refer-clojure :exclude [await])
   (:require [is.simm.partial-cps.runtime :as runtime]
-            #?(:clj [is.simm.partial-cps.ioc :refer [has-breakpoints? invert]]))
-  #?(:cljs (:require-macros [is.simm.partial-cps.async :refer [async with-trampoline]])))
+            #?(:clj [is.simm.partial-cps.ioc :as ioc :refer [has-breakpoints? invert]]))
+  #?(:cljs (:require-macros [is.simm.partial-cps.async :refer [async async+sync with-trampoline]])))
 
 (defn await
   "Awaits the asynchronous execution of continuation-passing style function
@@ -113,6 +113,18 @@
    ;; resolves, so this key is simply inert there.)
    'cljs.core/await `await-handler})
 
+(defn async-expr?
+  "Is x an asynchronous expression produced by the `async` macro (or `all`)?
+   Async expressions ARE plain 2-arity fns (fn? returns true — duck-typed
+   consumers keep working); this predicate is the reliable discriminator for
+   contracts where a fn-as-VALUE must be distinguished from an async return
+   (e.g. a query engine awaiting user functions that may themselves be
+   async). cljs: a property stamped on the emitted fn at creation.
+   clj: metadata (async exprs are rarely hot on the JVM)."
+  [x]
+  #?(:clj  (boolean (and (fn? x) (:is.simm.partial-cps/async (meta x))))
+     :cljs (boolean (and (fn? x) (true? (.-partial_cps_async_expr ^js x))))))
+
 #?(:clj
    (defmacro ^{:partial-cps/scope true} async
      "Defines a function that takes a successful and exceptional continuation,
@@ -127,10 +139,91 @@
      [& body]
      (let [r (gensym) e (gensym)
            params {:r r :e e :env &env :breakpoints breakpoints}
-           form (cons 'do body)]
-       `(fn [~r ~e]
-          (try
-            (if (in-trampoline?)
-              ~(invert params form)
-              (with-trampoline ~(invert params form)))
-            (catch ~(if (:js-globals &env) :default `Throwable) t# (~e t#)))))))
+           form (cons 'do body)
+           fn-form `(fn [~r ~e]
+                      (try
+                        (if (in-trampoline?)
+                          ~(invert params form)
+                          (with-trampoline ~(invert params form)))
+                        (catch ~(if (:js-globals &env) :default `Throwable) t# (~e t#))))]
+       (if (:js-globals &env)
+         `(let [f# ~fn-form]
+            (set! (.-partial_cps_async_expr f#) true)
+            f#)
+         `(with-meta ~fn-form {:is.simm.partial-cps/async true})))))
+
+#?(:clj
+   (defmacro ^{:partial-cps/scope true} async+sync
+     "One body, two execution modes — the dual-mode foundation.
+
+   Emits `(if sync? <direct-sync-form> (async body…))` on BOTH platforms —
+   a runtime dispatch amortized at whatever frequency the enclosing
+   function is called. `sync?` is honored everywhere: the CPS arm (with
+   its multi-shot, copyable continuations) is as available on the JVM as
+   on cljs.
+
+   When `sync?` is the LITERAL true or false the untaken arm is pruned at
+   compile time — zero overhead and no dead code. Consumers with a
+   platform-static mode (e.g. an engine that is always synchronous on the
+   JVM) should express that policy in a wrapper macro passing the literal,
+   not rely on the platform to imply it.
+
+   The strip resolves symbols with the SAME resolution the async transform
+   uses (an aliased or fully-qualified await strips; a breakpoint that is
+   also a macro, e.g. cljs.core/await, is matched before expansion), so no
+   suspension point can survive into the sync arm and throw at runtime.
+   The walk is env-threaded through binding forms, fn literals are opaque
+   in BOTH arms (a bare await inside one is a compile-time error — wrap the
+   fn body in its own (async …) if it should produce an async expression)."
+     [sync? & body]
+     (let [form (cons 'do body)
+           ctx {:breakpoints breakpoints :env &env}]
+       (cond
+         (true? sync?) (ioc/strip-breakpoints form ctx)
+         (false? sync?) `(async ~@body)
+         :else `(if ~sync?
+                  ~(ioc/strip-breakpoints form ctx)
+                  (async ~@body))))))
+
+(defn all
+  "Async expression resolving to a vector of the results of `exprs` — each
+   an async expression — invoked IN ORDER, each driven to its first true
+   suspension (or completion) before the next launches. All-warm inputs
+   therefore complete synchronously and the whole `all` resolves before it
+   returns, preserving the trampoline's sync-completion property. Rejects
+   with the FIRST error; other branches keep running to completion (no
+   cancellation — partial-cps has no cancellation primitive). Each expr is
+   invoked exactly once. Only its first completion counts. Empty input resolves to []."
+  [exprs]
+  (let [exprs (vec exprs)
+        n (count exprs)
+        f (fn [resolve reject]
+            (if (zero? n)
+              (invoke-continuation resolve [])
+              (let [results #?(:clj (object-array n) :cljs (make-array n))
+                    remaining (atom n)
+                    rejected? (atom false)]
+                (loop [i 0]
+                  (when (< i n)
+                    (let [settled? (atom false)
+                          succeed (fn [v]
+                                    (when (compare-and-set! settled? false true)
+                                      (aset results i v)
+                                      (when (and (zero? (swap! remaining dec))
+                                                 (not @rejected?))
+                                        (invoke-continuation resolve (vec results)))))
+                          fail (fn [err]
+                                 (when (and (compare-and-set! settled? false true)
+                                            (compare-and-set! rejected? false true))
+                                   (invoke-continuation reject err)))]
+                      ;; Drive each branch to suspension before starting the next.
+                      (try
+                        (with-trampoline ((nth exprs i) succeed fail))
+                        (catch #?(:clj Throwable :cljs :default) err
+                          ;; Do not reinterpret errors from downstream continuations.
+                          (if @settled? (throw err) (with-trampoline (fail err))))))
+                    (recur (inc i))))
+                nil)))]
+    #?(:cljs (set! (.-partial_cps_async_expr f) true))
+    #?(:clj (with-meta f {:is.simm.partial-cps/async true})
+       :cljs f)))

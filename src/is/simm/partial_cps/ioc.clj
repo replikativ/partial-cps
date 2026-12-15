@@ -306,6 +306,123 @@
         (when cache-key (swap! breakpoint-cache assoc cache-key (boolean result)))
         result))))
 
+(def ^:private pcps-async-sym 'is.simm.partial-cps.async/async)
+(def ^:private pcps-dual-sym 'is.simm.partial-cps.async/async+sync)
+
+(defn strip-breakpoints
+  "Emit the direct arm with the same lexical discovery and expansion caches
+   as inversion. Nested async scopes count as sites only for this pass."
+  [form {:keys [breakpoints env] :as ctx}]
+  (let [ctx (assoc ctx :direct-breakpoints breakpoints
+                   :breakpoints (assoc breakpoints pcps-async-sym true pcps-dual-sym true)
+                   :expansion-cache (atom {}) :breakpoint-cache (atom {})
+                   ::local-envs (atom {}))]
+    (letfn [(site-free? [env f]
+              (not (has-breakpoints? f (assoc ctx :env env))))
+            (walk-bindings [env bindings]
+            ;; sequential let-semantics: each init sees the previous bindings
+              (loop [env env, ps (seq (partition 2 bindings)), out []]
+                (if-let [[[b e] & more] ps]
+                  (let [e' (walk env e)
+                        syms (binding-symbols b)]
+                    (recur (:env (add-env-syms (assoc ctx :env env) syms)) more (conj out b e')))
+                  [env out])))
+            (walk-case* [env f]
+            ;; only RESULT positions are expressions; test constants must not
+            ;; be walked (a list-shaped constant is not a call)
+              (if (:js-globals env)
+              ;; cljs: (case* test keys-vec vals-vec default)
+                (let [[_ test keys-vec vals-vec default] f]
+                  (with-meta (list 'case* (walk env test) keys-vec
+                                   (mapv #(walk env %) vals-vec) (walk env default))
+                    (meta f)))
+              ;; clj: (case* ge shift mask default imap & args), imap {hash [const expr]}
+              ;; — rebuilt via (empty imap): the compiler depends on the imap's
+              ;; map TYPE/ordering for dispatch (a plain {} misdispatches)
+                (let [[_ ge shift mask default imap & more] f
+                      imap' (reduce-kv (fn [m k [c e]] (assoc m k [c (walk env e)]))
+                                       (empty imap) imap)]
+                  (with-meta (list* 'case* ge shift mask (walk env default) imap' more)
+                    (meta f)))))
+            (walk [env f]
+              (cond
+              ;; verbatim fast path: nothing to rewrite anywhere below
+                (site-free? env f) f
+
+                (seq? f)
+                (let [head (first f)]
+                  (cond
+                    (#{'quote 'var} head) f
+
+                    (binding-operator? env head)
+                    (with-meta (cons head (map #(walk env %) (rest f))) (meta f))
+
+                    (and (symbol? head)
+                         (contains? (:direct-breakpoints ctx) (var-name env head)))
+                    (do (assert (= 2 (count f))
+                                (str "breakpoint call must have exactly one argument: " f))
+                        (walk env (second f)))
+
+                    (and (symbol? head)
+                         (= pcps-async-sym (var-name env head)))
+                    (with-meta (cons 'do (map #(walk env %) (rest f))) (meta f))
+
+                    (and (symbol? head)
+                         (= pcps-dual-sym (var-name env head)))
+                    (with-meta (cons 'do (map #(walk env %) (drop 2 f))) (meta f))
+
+                  ;; (. obj member) / (. obj (method args…)) / (. obj method args…):
+                  ;; the member position is not call position — never resolve it
+                    (= '. head)
+                    (let [[_ target & more] f
+                          fix (fn [m] (if (seq? m)
+                                        (with-meta (cons (first m) (map #(walk env %) (rest m)))
+                                          (meta m))
+                                        (walk env m)))]
+                      (with-meta (list* '. (walk env target) (map fix more)) (meta f)))
+
+                    :else
+                    (if-let [[expanded _] (expansion f env (:expansion-cache ctx))]
+                      (walk env expanded)
+                      (case head
+                        (fn* reify* deftype*)
+                        (do (assert-no-bare-breakpoints! (assoc ctx :env env) f)
+                            f)
+
+                        (let* loop*)
+                        (let [[_ bindings & body] f
+                              [env' bindings'] (walk-bindings env bindings)]
+                          (with-meta
+                            (list* head (vec bindings') (map #(walk env' %) body))
+                            (meta f)))
+
+                        letfn*
+                        (let [[_ bindings & body] f
+                              names (take-nth 2 bindings)
+                              env' (:env (add-env-syms (assoc ctx :env env) names))]
+                          (with-meta
+                            (list* 'letfn*
+                                   (vec (map-indexed (fn [i x] (if (odd? i) (walk env' x) x))
+                                                     bindings))
+                                   (map #(walk env' %) body))
+                            (meta f)))
+
+                        catch
+                        (let [[_ cls b & body] f
+                              env' (:env (add-env-syms (assoc ctx :env env) [b]))]
+                          (with-meta (list* 'catch cls b (map #(walk env' %) body)) (meta f)))
+
+                        case*
+                        (walk-case* env f)
+
+                        (with-meta (apply list (map #(walk env %) f)) (meta f))))))
+
+                (vector? f) (with-meta (mapv #(walk env %) f) (meta f))
+                (map? f) (into (empty f) (map (fn [[k v]] [(walk env k) (walk env v)])) f)
+                (set? f) (into (empty f) (map #(walk env %)) f)
+                :else f))]
+      (walk env form))))
+
 (defn can-inline?
   [form]
   (or (not (coll? form)) ; inline non-collection literals and symbols

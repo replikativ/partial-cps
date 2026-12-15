@@ -59,6 +59,28 @@ Add to your dependencies:
  (fn [error] (println "Error:" error)))
 ```
 
+### One algorithm with synchronous and asynchronous reads
+
+With `is.simm.partial-cps.async` aliased as `pa`, pass the mode through to the
+read operation. On both the JVM and ClojureScript, a literal boolean selects
+one arm at compile time. A runtime flag selects the arm on each call.
+
+```clojure
+(defn read-count [read-page key sync?]
+  (pa/async+sync sync?
+    (count (pa/await (read-page key sync?)))))
+```
+
+For `true`, the read must return the page directly. The direct arm removes
+`await` and cannot block on asynchronous storage. For `false`, the read and
+`read-count` both return CPS expressions. Use `pa/async-expr?` to recognize
+expressions marked by this library.
+
+For independent reads, `(pa/await (pa/all reads))` gathers results in input
+order. Each input starts in turn and runs until it suspends or finishes.
+Only the first completion of each input counts. The first failure rejects
+the gather. Other reads continue, so batch large inputs to bound concurrency.
+
 ### Error Handling
 
 Errors propagate naturally through the async chain:
