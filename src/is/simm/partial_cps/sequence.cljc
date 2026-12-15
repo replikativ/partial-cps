@@ -179,9 +179,12 @@
 
 ;; Transducers
 
-(defn- reduce-chunk [rf init chunk]
-  ;; Keep the reduced wrapper across the chunk boundary. core/reduce would
-  ;; unwrap it and the outer loop would incorrectly request another chunk.
+(defn reduce-chunk
+  "Fold one nonempty, counted, indexed chunk with synchronous (rf acc item).
+  Stops immediately on reduced and returns the wrapper intact so the caller
+  can stop before reading another chunk. The caller owns initialization,
+  completion and unwrapping. Does not request the tail or suspend."
+  [rf init chunk]
   (let [n (count chunk)]
     (when (zero? n)
       (throw (ex-info "achunk-next returned an empty chunk" {})))

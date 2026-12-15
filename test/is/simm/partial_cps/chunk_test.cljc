@@ -82,3 +82,28 @@
   (let [result (atom nil)]
     ((ps/into [] (Page. [] nil (atom []))) #(reset! result %) #(reset! result %))
     (is (= "achunk-next returned an empty chunk" (ex-message @result)))))
+
+(deftest reduce-chunk-contract
+  (let [chunk (subvec [:before nil false 3 :after] 1 4)]
+    (is (= [:seed nil false 3] (ps/reduce-chunk conj [:seed] chunk)))
+    (doseq [stop [1 2 3]]
+      (let [visited (atom [])
+            marker (reduced false)
+            step (fn [acc x]
+                   (swap! visited conj x)
+                   (if (= stop (count @visited)) marker acc))]
+        (is (identical? marker (ps/reduce-chunk step nil chunk)))
+        (is (= (take stop chunk) @visited)))))
+  (is (thrown-with-msg? #?(:clj Exception :cljs js/Error) #"empty chunk"
+                        (ps/reduce-chunk conj [] []))))
+
+(deftest chunk-partition-independence
+  (let [xs (vec (range 137))
+        xf (comp (filter odd?) (map inc) (take 41) (partition-all 6))]
+    (doseq [size [1 2 7 31 32 33 128 137]]
+      (let [calls (atom [])
+            pages (reduce (fn [tail vs] (Page. (vec vs) tail calls))
+                          nil (reverse (partition-all size xs)))]
+        (is (= (into [] xf xs) (run-now (ps/into [] xf pages))))
+        ;; The 41st odd input is 81. No further page may be requested.
+        (is (= (inc (quot 81 size)) (count @calls)))))))
