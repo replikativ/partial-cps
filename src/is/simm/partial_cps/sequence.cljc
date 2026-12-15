@@ -20,6 +20,16 @@
           (process value)
           (recur rest-seq)))"))
 
+(defprotocol PAsyncChunkedSeq
+  "Optional bulk read for PAsyncSeq sources. Reading a chunk must be
+  equivalent to reading its elements in order with anext. Do not implement
+  this on a source where reading ahead would consume later effects."
+  (achunk-next [this]
+    "Return an async expression yielding [chunk tail] or nil at exhaustion.
+    The chunk is a nonempty, read-only, counted and indexed view. The tail
+    is the position after the chunk (a PAsyncSeq or nil). Consumers may
+    stop partway through the chunk without requesting the tail."))
+
 (extend-type nil
   PAsyncSeq
   (anext [_] (async nil)))
@@ -125,6 +135,28 @@
              (resolve [(clojure.core/first r) (clojure.core/rest r)])
              (resolve nil)))))))
 
+(defn- vector-chunk [v]
+  (fn [resolve _reject]
+    (let [n (count v)]
+      (resolve (when (pos? n)
+                 (if (<= n 32)
+                   [v nil]
+                   [(subvec v 0 32) (subvec v 32)]))))))
+
+;; Extend only stock vectors and their tails. A lazy seq can perform
+;; arbitrary work when forced, even when its backing storage is chunked.
+#?(:jolt nil
+   :clj (extend-protocol PAsyncChunkedSeq
+          clojure.lang.PersistentVector
+          (achunk-next [v] (vector-chunk v))
+          clojure.lang.APersistentVector$SubVector
+          (achunk-next [v] (vector-chunk v)))
+   :cljs (extend-protocol PAsyncChunkedSeq
+           cljs.core/PersistentVector
+           (achunk-next [v] (vector-chunk v))
+           cljs.core/Subvec
+           (achunk-next [v] (vector-chunk v))))
+
 (defn first
   "Returns async expression yielding first element, or nil if empty.
 
@@ -147,19 +179,37 @@
 
 ;; Transducers
 
+(defn- reduce-chunk [rf init chunk]
+  ;; Keep the reduced wrapper across the chunk boundary. core/reduce would
+  ;; unwrap it and the outer loop would incorrectly request another chunk.
+  (let [n (count chunk)]
+    (when (zero? n)
+      (throw (ex-info "achunk-next returned an empty chunk" {})))
+    (loop [i 0 acc init]
+      (let [result (rf acc (nth chunk i))]
+        (if (or (reduced? result) (= (inc i) n))
+          result
+          (recur (inc i) result))))))
+
 (defn transduce
-  "Transduce over an AsyncSeq eagerly, returning a Promise of the final result."
+  "Return an async expression reducing a source, using achunk-next where
+  supported. A reduced result stops even within a chunk."
   [xform f init async-seq]
   (async
    (let [rf (xform f)]
-     (loop [result init
-            seq async-seq]
-       (if seq
-         (if-let [[v rest-seq] (await (anext seq))]
-           (let [result' (rf result v)]
+     (loop [result init src async-seq bulk? (satisfies? PAsyncChunkedSeq async-seq)]
+       (if src
+         (if-let [[v tail] (await (if bulk? (achunk-next src) (anext src)))]
+           (let [result' (if bulk? (reduce-chunk rf result v) (rf result v))]
              (if (reduced? result')
                (rf (unreduced result'))
-               (recur result' rest-seq)))
+               ;; Negative JVM protocol lookup walks the class hierarchy.
+               ;; Reuse it only within this traversal and class. CLJS can
+               ;; implement a protocol on an individual object.
+               (recur result' tail
+                      #?(:clj (if (identical? (class src) (class tail))
+                                bulk? (satisfies? PAsyncChunkedSeq tail))
+                         :cljs (satisfies? PAsyncChunkedSeq tail)))))
            (rf result))
          (rf result))))))
 
