@@ -55,21 +55,30 @@
                   cause)))))))
 
 (defn expand-macro
-  "Expand a macro form if it's actually a macro. Returns [expanded changed?]"
+  "Expand a macro form if it's actually a macro. Returns [expanded changed?],
+   or nil when the form is no macro call or the macro returned the form itself.
+
+   A ClojureScript compiler macro returns its `&form` for a call it doesn't
+   rewrite, which then compiles as a call of the function of the same name:
+   ClojureScript's analyzer, like Clojure's macroexpand, stops expanding when
+   the expansion is the form. Expanding it again recursed until the stack
+   overflowed."
   [form env]
   (when (and (seq? form) (symbol? (first form)))
-    (let [sym (first form)]
-      (if (:js-globals env)
-        ;; ClojureScript
-        (let [macro-info (resolve-macro-var-cljs env sym)]
-          (when (:macro macro-info)
-            (let [expanded (apply (resolve (:name macro-info))
-                                  form env (rest form))]
-              [expanded true])))
-        ;; Clojure — use meta check for SCI compatibility (SCI vars lack .isMacro field)
-        (when-let [resolved (resolve env sym)]
-          (when (:macro (meta resolved))
-            (expand-clj resolved form env)))))))
+    (let [sym (first form)
+          result (if (:js-globals env)
+                   ;; ClojureScript
+                   (let [macro-info (resolve-macro-var-cljs env sym)]
+                     (when (:macro macro-info)
+                       (let [expanded (apply (resolve (:name macro-info))
+                                             form env (rest form))]
+                         [expanded true])))
+                   ;; Clojure — use meta check for SCI compatibility (SCI vars lack .isMacro field)
+                   (when-let [resolved (resolve env sym)]
+                     (when (:macro (meta resolved))
+                       (expand-clj resolved form env))))]
+      (when-not (identical? form (first result))
+        result))))
 
 (defn binding-symbols
   "Names bound by a symbol or a Clojure destructuring form."
