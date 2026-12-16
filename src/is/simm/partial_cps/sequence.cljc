@@ -558,9 +558,10 @@
                    e (gensym "e__")
                    params {:r r :e e :env &env :breakpoints merged-breakpoints}
                    ;; Core CPS execution with trampoline
-                   cps-execution `(if (async/in-trampoline?)
-                                    ~(ioc/invert params body-form)
-                                    (async/with-trampoline ~(ioc/invert params body-form)))
+                   cps-execution `(let [token# async/*in-trampoline*]
+                                    (if (is.simm.partial-cps.runtime/owns-trampoline? token#)
+                                      (is.simm.partial-cps.runtime/offer token# ~(ioc/invert params body-form))
+                                      (async/with-trampoline ~(ioc/invert params body-form))))
                    ;; Wrap with user bindings if any
                    wrapped-execution (if (seq restore-bindings)
                                        `(binding ~restore-bindings ~cps-execution)

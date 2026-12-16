@@ -10,9 +10,11 @@
    raise. cps-fn is expected to eventually either call resolve with the result,
    call raise with the exception or just throw in the calling thread. A
    cps-fn that calls resolve or raise SYNCHRONOUSLY, on the calling thread,
-   must return what that call returned: inside a loop it is the Thunk of the
-   `recur`, and the trampoline that called cps-fn is the one to force it. The
-   return value of a cps-fn that completes later is ignored. Effectively returns the value passed to
+   should return what that call returned: inside a loop it is the Thunk of the
+   `recur`, and returning it lets the trampoline that called cps-fn force it in
+   place. A cps-fn that returns something else loses nothing: the trampoline
+   runs that Thunk before it exits instead. The return value of a cps-fn that
+   completes later is ignored. Effectively returns the value passed to
    resolve or throws the exception passed to raise (or thrown) but does not
    block the calling tread.
 
@@ -44,13 +46,17 @@
      `(runtime/call-in-trampoline
        (fn [token#]
          (binding [*in-trampoline* token#]
-           ;; The initial segment creates its closures outside the loop.
-           ;; CLJS emits per-iteration closure wrappers inside loop bindings.
-           (let [initial# (do ~@body)]
-             (loop [result# initial#]
-               (if (runtime/thunk? result#)
-                 (recur (runtime/force-thunk result#))
-                 result#))))))))
+           (try
+             ;; The initial segment creates its closures outside the loop.
+             ;; CLJS emits per-iteration closure wrappers inside loop bindings.
+             (let [initial# (do ~@body)]
+               (loop [result# initial#]
+                 (if (runtime/thunk? result#)
+                   (recur (runtime/force-thunk result#))
+                   result#)))
+             ;; Before leaving, run what was offered to this activation and
+             ;; dropped by its caller (see `runtime/offer`).
+             (finally (runtime/drain! token#))))))))
 
 (defn invoke-continuation
   "Invoke a CPS continuation, handling Thunk returns via trampoline.
@@ -67,10 +73,13 @@
   [cont-fn & args]
   (let [result (apply cont-fn args)]
     (if (runtime/thunk? result)
-      (if (in-trampoline?)
-        result  ; Already in trampoline, return Thunk
-        ;; Not in trampoline, execute it
-        (with-trampoline result))
+      (let [token *in-trampoline*]
+        (if (runtime/owns-trampoline? token)
+          ;; Already in a trampoline: offer it, so that a caller that drops it
+          ;; does not lose it.
+          (runtime/offer token result)
+          ;; Not in trampoline, execute it
+          (with-trampoline result)))
       result)))
 
 (defn ^:is.simm.partial-cps.ioc/eager-arguments await-handler
@@ -96,9 +105,11 @@
       ;; skip that pass → linear compile. (Semantically identical here.)
       `(let [safe-r# (fn [v#]
                        (try
-                         (if (in-trampoline?)
-                           (~r v#)
-                           (with-trampoline (~r v#)))
+                         ;; One read of the dynamic var: it is on every resume.
+                         (let [token# *in-trampoline*]
+                           (if (runtime/owns-trampoline? token#)
+                             (runtime/offer token# (~r v#))
+                             (with-trampoline (~r v#))))
                          (catch ~(if (:js-globals env) :default `Throwable) t# (~e t#))))]
          (~(first args) safe-r# ~e)))))
 
@@ -142,9 +153,10 @@
            form (cons 'do body)
            fn-form `(fn [~r ~e]
                       (try
-                        (if (in-trampoline?)
-                          ~(invert params form)
-                          (with-trampoline ~(invert params form)))
+                        (let [token# *in-trampoline*]
+                          (if (runtime/owns-trampoline? token#)
+                            (runtime/offer token# ~(invert params form))
+                            (with-trampoline ~(invert params form))))
                         (catch ~(if (:js-globals &env) :default `Throwable) t# (~e t#))))]
        (if (:js-globals &env)
          `(let [f# ~fn-form]

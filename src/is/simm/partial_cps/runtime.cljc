@@ -94,12 +94,118 @@
 (def ^:private active-trampoline
   #?(:clj (ThreadLocal.) :cljs (volatile! nil)))
 
+;; -----------------------------------------------------------------------------
+;; Thunks handed to a trampoline by code that may drop them
+;;
+;; Inside a running trampoline, an entry point (an `async` expression being
+;; invoked, an `await` resuming, `invoke-continuation`) returns its next bounce
+;; as a Thunk instead of running it, so that deep chains do not grow the stack.
+;; Its CALLER is meant to return that Thunk to the trampoline. `await` does.
+;; Ordinary code need not: a callback that starts more asynchronous work and
+;; returns nil, a test runner, an event handler. The Thunk was then lost, and
+;; the work with it, silently.
+;;
+;; So an entry point OFFERS the Thunk: it registers it with the running
+;; activation and returns a run-once wrapper of it. A caller that returns the
+;; wrapper keeps the work exactly where it was. A caller that drops it leaves
+;; it registered, and the activation runs it before it exits. Either way it
+;; runs once: the wrapper hands its Thunk out a single time, whoever forces
+;; it, through `force-thunk` or not.
+;; -----------------------------------------------------------------------------
+
+(deftype ^:no-doc Activation [pending])
+
+(defn- new-activation []
+  (Activation. #?(:clj (java.util.ArrayList.) :cljs (array))))
+
+(defprotocol ^:no-doc IOffered
+  (-taken? [this] "Whether the offered Thunk was handed out."))
+
+;; The Thunk's own fn: forcing it runs the offered Thunk once, and is empty after.
+(deftype ^:no-doc Offered [#?(:clj ^:volatile-mutable thunk :cljs ^:mutable thunk)]
+  IOffered
+  (-taken? [_] (nil? thunk))
+  #?@(:clj [clojure.lang.IFn
+            (invoke [_]
+                    (let [t thunk]
+                      (when (some? t)
+                        (set! thunk nil)
+                        (force-thunk t))))]
+      :cljs [IFn
+             (-invoke [_]
+                      (let [t thunk]
+                        (when (some? t)
+                          (set! thunk nil)
+                          (force-thunk t))))]))
+
+(defn- offered? [t]
+  (instance? Offered (.-f ^Thunk t)))
+
+(defn- pending-count [pending]
+  #?(:clj (.size ^java.util.ArrayList pending) :cljs (.-length pending)))
+
+(defn- compact!
+  "Remove the entries of `pending` whose Thunk was already taken, keeping the
+   order of the rest."
+  [pending]
+  #?(:clj (.removeIf ^java.util.ArrayList pending
+                     (reify java.util.function.Predicate
+                       (test [_ offered] (-taken? offered))))
+     :cljs (let [n (.-length pending)]
+             (loop [i 0 kept 0]
+               (if (< i n)
+                 (let [offered (aget pending i)]
+                   (if (-taken? offered)
+                     (recur (inc i) kept)
+                     (do (aset pending kept offered)
+                         (recur (inc i) (inc kept)))))
+                 (set! (.-length pending) kept))))))
+
+(defn offer
+  "Return `result` from an entry point running in the trampoline activation
+   `token` (the owned value of `async/*in-trampoline*`). A Thunk is registered
+   with the activation and returned wrapped, so that it runs once whether the
+   caller returns it to the trampoline or drops it. Anything else is returned
+   as it is."
+  [token result]
+  (if (and (thunk? result) (not (offered? result)))
+    (let [pending (.-pending ^Activation token)
+          n (pending-count pending)
+          offered (Offered. result)]
+      ;; A Thunk its caller returned is taken right after it is offered.
+      ;; Clear those out at every power of two from 64 on: amortised O(1),
+      ;; and `pending` stays within twice the number of dropped Thunks.
+      (when (and (>= n 64) (zero? (bit-and n (dec n))))
+        (compact! pending))
+      #?(:clj (.add ^java.util.ArrayList pending offered)
+         :cljs (.push pending offered))
+      (Thunk. offered))
+    result))
+
+(defn drain!
+  "Run, in the order they were offered, the Thunks offered to the activation
+   `token` that no caller returned to it. Called by the trampoline as it exits."
+  [token]
+  (let [pending (.-pending ^Activation token)]
+    (loop []
+      (when (pos? (pending-count pending))
+        ;; Take the batch out first: running it may offer more.
+        (let [batch #?(:clj (let [^objects a (.toArray ^java.util.ArrayList pending)]
+                              (.clear ^java.util.ArrayList pending)
+                              a)
+                       :cljs (.splice pending 0))]
+          (dotimes [i (alength batch)]
+            (loop [r ((aget batch i))]
+              (when (thunk? r)
+                (recur (force-thunk r))))))
+        (recur)))))
+
 (defn enter-trampoline!
   "Mark a new trampoline activation on this thread. Returns [token previous]:
    bind `async/*in-trampoline*` to `token`, pass `previous` to
    `leave-trampoline!` in a `finally`."
   []
-  (let [token #?(:clj (Object.) :cljs (js-obj))
+  (let [token (new-activation)
         previous #?(:clj (.get ^ThreadLocal active-trampoline) :cljs @active-trampoline)]
     #?(:clj (.set ^ThreadLocal active-trampoline token)
        :cljs (vreset! active-trampoline token))
