@@ -162,3 +162,19 @@
     (is (= [[:finally {:world :child :bindings {:key :inner}}]
             [:catch {:world :child :bindings {:key :outer}} :failure]] @seen))
     (is (= [[:ok :caught]] @values))))
+
+(deftest dropped-recovery-preserves-registered-scope
+  (let [seen (atom [])
+        fail (fn [_ reject] (reject (ex-info "retry" {})) nil)
+        op (async
+            (binding [*context* (assoc *context* :bindings {:key :inner})]
+              (loop [i 0]
+                (if (< i 3)
+                  (do (try (await fail) (catch #?(:clj Exception :cljs :default) _ nil))
+                      (swap! seen conj *context*)
+                      (recur (inc i)))
+                  :done)))
+            *context*)
+        outer {:world :parent :bindings {:key :outer}}]
+    (is (= [[:ok outer]] (binding [*context* outer] @(outcome op))))
+    (is (= (vec (repeat 3 (assoc outer :bindings {:key :inner}))) @seen))))

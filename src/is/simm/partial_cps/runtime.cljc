@@ -183,22 +183,31 @@
     result))
 
 (defn drain!
-  "Run, in the order they were offered, the Thunks offered to the activation
-   `token` that no caller returned to it. Called by the trampoline as it exits."
-  [token]
-  (let [pending (.-pending ^Activation token)]
-    (loop []
-      (when (pos? (pending-count pending))
-        ;; Take the batch out first: running it may offer more.
-        (let [batch #?(:clj (let [^objects a (.toArray ^java.util.ArrayList pending)]
-                              (.clear ^java.util.ArrayList pending)
-                              a)
-                       :cljs (.splice pending 0))]
-          (dotimes [i (alength batch)]
-            (loop [r ((aget batch i))]
-              (when (thunk? r)
-                (recur (force-thunk r))))))
-        (recur)))))
+  "Finish dropped work in offer order, including work offered while
+   draining. Rethrow the first failure after all batches have run."
+  ([token] (drain! token nil))
+  ([token failure]
+   ;; Box failures because JS can throw nil or false.
+   (let [pending (.-pending ^Activation token)]
+     (loop [failure failure]
+       (if (zero? (pending-count pending))
+         (when failure (throw (first failure)))
+         (let [batch #?(:clj (let [^objects a (.toArray ^java.util.ArrayList pending)]
+                               (.clear ^java.util.ArrayList pending)
+                               a)
+                        :cljs (.splice pending 0))]
+           (recur
+            (loop [i 0 failure failure]
+              (if (= i (alength batch))
+                failure
+                (let [failure (try
+                                (loop [r ((aget batch i))]
+                                  (when (thunk? r)
+                                    (recur (force-thunk r))))
+                                failure
+                                (catch #?(:clj Throwable :cljs :default) t
+                                  (or failure [t])))]
+                  (recur (inc i) failure)))))))))))
 
 (defn enter-trampoline!
   "Mark a new trampoline activation on this thread. Returns [token previous]:

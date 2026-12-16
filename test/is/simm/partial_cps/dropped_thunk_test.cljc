@@ -109,3 +109,68 @@
        (fn [e] (throw e))))
     (is (= 100 (count @sizes)))
     (is (every? #(< % 128) @sizes) (str "largest: " (apply max @sizes)))))
+
+(deftest caught-rejections-resume-the-loop
+  (doseq [mode [:returned :dropped :later]]
+    (let [resume (atom nil)
+          results (atom [])
+          fail (fn [_ reject]
+                 (let [deliver! #(reject (ex-info "retry" {}))]
+                   (case mode
+                     :returned (deliver!)
+                     :dropped (do (deliver!) nil)
+                     :later (do (reset! resume deliver!) nil))))
+          op (async (loop [i 0]
+                      (if (< i 3)
+                        (recur (+ i (try (await fail)
+                                         (catch #?(:clj Exception :cljs :default) _ 1))))
+                        i)))]
+      (op #(swap! results conj %) #(swap! results conj [:error %]))
+      (when (= mode :later)
+        (dotimes [_ 3]
+          (let [f @resume]
+            (reset! resume nil)
+            (when f (f)))))
+      (is (= [3] @results) (str mode)))))
+
+(deftest draining-finishes-other-work-before-rethrowing
+  (doseq [body-fails? [false true]]
+    (let [seen (atom [])
+          body-error (ex-info "body" {})
+          drain-error (ex-info "drain" {})
+          offer! (fn [f] (runtime/offer pcps/*in-trampoline* (runtime/->thunk f)))
+          failure (try
+                    (with-trampoline
+                      (offer! (fn []
+                                (offer! #(swap! seen conj :later))
+                                (throw drain-error)))
+                      (offer! #(swap! seen conj :next))
+                      (when body-fails? (throw body-error)))
+                    (catch #?(:clj Throwable :cljs :default) e e))]
+      (is (identical? (if body-fails? body-error drain-error) failure))
+      (is (= [:next :later] @seen)))))
+
+(deftest each-invocation-owns-its-bounce
+  (let [seen (atom [])
+        resume (fn [x] (runtime/->thunk #(swap! seen conj x)))]
+    (with-trampoline
+      (pcps/invoke-continuation resume :dropped)
+      (pcps/invoke-continuation resume :returned))
+    (is (= [:returned :dropped] @seen))))
+
+(deftest forwarding-rejection-stays-stack-safe
+  (let [failure (ex-info "bottom" {})
+        seen (atom [])]
+    (letfn [(chain [n]
+              (async
+               ;; Bounce before descending so only the rejection path
+               ;; could grow the host stack.
+               (loop [i 0]
+                 (if (zero? i)
+                   (recur (await (async 1)))
+                   (if (pos? n)
+                     (await (chain (dec n)))
+                     (throw failure))))))]
+      ((chain 2000) #(swap! seen conj %) #(swap! seen conj %))
+      (is (= 1 (count @seen)))
+      (is (identical? failure (first @seen))))))

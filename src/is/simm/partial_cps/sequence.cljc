@@ -569,7 +569,7 @@
                `(fn [~r ~e]
                   (try
                     ~wrapped-execution
-                    (catch ~(if (:js-globals &env) :default `Throwable) t# (~e t#))))))
+                    (catch ~(if (:js-globals &env) :default `Throwable) t# (async/invoke-continuation ~e t#))))))
 
            ;; Group bindings with their modifiers
            to-groups (fn [seq-exprs]

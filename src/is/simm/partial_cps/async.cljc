@@ -54,8 +54,10 @@
                  (if (runtime/thunk? result#)
                    (recur (runtime/force-thunk result#))
                    result#)))
-             ;; Before leaving, run what was offered to this activation and
-             ;; dropped by its caller (see `runtime/offer`).
+             ;; On a failing body, drain with the original failure first.
+             ;; The finally then finds an empty queue.
+             (catch ~(if (:js-globals &env) :default `Throwable) t#
+               (runtime/drain! token# [t#]))
              (finally (runtime/drain! token#))))))))
 
 (defn invoke-continuation
@@ -82,6 +84,21 @@
           (with-trampoline result)))
       result)))
 
+(defn- wrap-rejection [reject]
+  (fn [err] (invoke-continuation reject err)))
+
+;; Forwarding an unchanged handler down a long chain must not build a
+;; matching chain of calls on rejection. Keep it a native callback on JS.
+(defn ^:no-doc rejection-handler [reject]
+  #?(:clj (if (::rejection-handler (meta reject))
+            reject
+            (with-meta (wrap-rejection reject) {::rejection-handler true}))
+     :cljs (if (and (fn? reject) (true? (.-partial_cps_reject ^js reject)))
+             reject
+             (let [f (wrap-rejection reject)]
+               (set! (.-partial_cps_reject ^js f) true)
+               f))))
+
 (defn ^:is.simm.partial-cps.ioc/eager-arguments await-handler
   "Provides effect handler code for await.
 
@@ -103,15 +120,19 @@
       ;; cljs's analyzer runs a second analysis pass over *named* fns, which compounds
       ;; multiplicatively across the per-await nesting (O(2^N) compile). Anonymous fns
       ;; skip that pass → linear compile. (Semantically identical here.)
-      `(let [safe-r# (fn [v#]
+      ;; A caught rejection can recur just like a successful resume.
+      ;; Drive its return value too, without catching errors from the
+      ;; rejection handler and feeding them back to the same handler.
+      `(let [safe-e# (rejection-handler ~e)
+             safe-r# (fn [v#]
                        (try
                          ;; One read of the dynamic var: it is on every resume.
                          (let [token# *in-trampoline*]
                            (if (runtime/owns-trampoline? token#)
                              (runtime/offer token# (~r v#))
                              (with-trampoline (~r v#))))
-                         (catch ~(if (:js-globals env) :default `Throwable) t# (~e t#))))]
-         (~(first args) safe-r# ~e)))))
+                         (catch ~(if (:js-globals env) :default `Throwable) t# (safe-e# t#))))]
+         (~(first args) safe-r# safe-e#)))))
 
 (def ^:no-doc breakpoints
   {`await `await-handler
@@ -153,11 +174,12 @@
            form (cons 'do body)
            fn-form `(fn [~r ~e]
                       (try
-                        (let [token# *in-trampoline*]
+                        (let [token# *in-trampoline*
+                              ~e (rejection-handler ~e)]
                           (if (runtime/owns-trampoline? token#)
                             (runtime/offer token# ~(invert params form))
                             (with-trampoline ~(invert params form))))
-                        (catch ~(if (:js-globals &env) :default `Throwable) t# (~e t#))))]
+                        (catch ~(if (:js-globals &env) :default `Throwable) t# (invoke-continuation ~e t#))))]
        (if (:js-globals &env)
          `(let [f# ~fn-form]
             (set! (.-partial_cps_async_expr f#) true)
