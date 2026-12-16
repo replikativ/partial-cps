@@ -10,9 +10,11 @@
    raise. cps-fn is expected to eventually either call resolve with the result,
    call raise with the exception or just throw in the calling thread. A
    cps-fn that calls resolve or raise SYNCHRONOUSLY, on the calling thread,
-   must return what that call returned: inside a loop it is the Thunk of the
-   `recur`, and the trampoline that called cps-fn is the one to force it. The
-   return value of a cps-fn that completes later is ignored. Effectively returns the value passed to
+   should return what that call returned: inside a loop it is the Thunk of the
+   `recur`, and returning it lets the trampoline that called cps-fn force it in
+   place. A cps-fn that returns something else loses nothing: the trampoline
+   runs that Thunk before it exits instead. The return value of a cps-fn that
+   completes later is ignored. Effectively returns the value passed to
    resolve or throws the exception passed to raise (or thrown) but does not
    block the calling tread.
 
@@ -44,13 +46,19 @@
      `(runtime/call-in-trampoline
        (fn [token#]
          (binding [*in-trampoline* token#]
-           ;; The initial segment creates its closures outside the loop.
-           ;; CLJS emits per-iteration closure wrappers inside loop bindings.
-           (let [initial# (do ~@body)]
-             (loop [result# initial#]
-               (if (runtime/thunk? result#)
-                 (recur (runtime/force-thunk result#))
-                 result#))))))))
+           (try
+             ;; The initial segment creates its closures outside the loop.
+             ;; CLJS emits per-iteration closure wrappers inside loop bindings.
+             (let [initial# (do ~@body)]
+               (loop [result# initial#]
+                 (if (runtime/thunk? result#)
+                   (recur (runtime/force-thunk result#))
+                   result#)))
+             ;; On a failing body, drain with the original failure first.
+             ;; The finally then finds an empty queue.
+             (catch ~(if (:js-globals &env) :default `Throwable) t#
+               (runtime/drain! token# [t#]))
+             (finally (runtime/drain! token#))))))))
 
 (defn invoke-continuation
   "Invoke a CPS continuation, handling Thunk returns via trampoline.
@@ -67,11 +75,29 @@
   [cont-fn & args]
   (let [result (apply cont-fn args)]
     (if (runtime/thunk? result)
-      (if (in-trampoline?)
-        result  ; Already in trampoline, return Thunk
-        ;; Not in trampoline, execute it
-        (with-trampoline result))
+      (let [token *in-trampoline*]
+        (if (runtime/owns-trampoline? token)
+          ;; Already in a trampoline: offer it, so that a caller that drops it
+          ;; does not lose it.
+          (runtime/offer token result)
+          ;; Not in trampoline, execute it
+          (with-trampoline result)))
       result)))
+
+(defn- wrap-rejection [reject]
+  (fn [err] (invoke-continuation reject err)))
+
+;; Forwarding an unchanged handler down a long chain must not build a
+;; matching chain of calls on rejection. Keep it a native callback on JS.
+(defn ^:no-doc rejection-handler [reject]
+  #?(:clj (if (::rejection-handler (meta reject))
+            reject
+            (with-meta (wrap-rejection reject) {::rejection-handler true}))
+     :cljs (if (and (fn? reject) (true? (.-partial_cps_reject ^js reject)))
+             reject
+             (let [f (wrap-rejection reject)]
+               (set! (.-partial_cps_reject ^js f) true)
+               f))))
 
 (defn ^:is.simm.partial-cps.ioc/eager-arguments await-handler
   "Provides effect handler code for await.
@@ -94,13 +120,19 @@
       ;; cljs's analyzer runs a second analysis pass over *named* fns, which compounds
       ;; multiplicatively across the per-await nesting (O(2^N) compile). Anonymous fns
       ;; skip that pass → linear compile. (Semantically identical here.)
-      `(let [safe-r# (fn [v#]
+      ;; A caught rejection can recur just like a successful resume.
+      ;; Drive its return value too, without catching errors from the
+      ;; rejection handler and feeding them back to the same handler.
+      `(let [safe-e# (rejection-handler ~e)
+             safe-r# (fn [v#]
                        (try
-                         (if (in-trampoline?)
-                           (~r v#)
-                           (with-trampoline (~r v#)))
-                         (catch ~(if (:js-globals env) :default `Throwable) t# (~e t#))))]
-         (~(first args) safe-r# ~e)))))
+                         ;; One read of the dynamic var: it is on every resume.
+                         (let [token# *in-trampoline*]
+                           (if (runtime/owns-trampoline? token#)
+                             (runtime/offer token# (~r v#))
+                             (with-trampoline (~r v#))))
+                         (catch ~(if (:js-globals env) :default `Throwable) t# (safe-e# t#))))]
+         (~(first args) safe-r# safe-e#)))))
 
 (def ^:no-doc breakpoints
   {`await `await-handler
@@ -142,10 +174,12 @@
            form (cons 'do body)
            fn-form `(fn [~r ~e]
                       (try
-                        (if (in-trampoline?)
-                          ~(invert params form)
-                          (with-trampoline ~(invert params form)))
-                        (catch ~(if (:js-globals &env) :default `Throwable) t# (~e t#))))]
+                        (let [token# *in-trampoline*
+                              ~e (rejection-handler ~e)]
+                          (if (runtime/owns-trampoline? token#)
+                            (runtime/offer token# ~(invert params form))
+                            (with-trampoline ~(invert params form))))
+                        (catch ~(if (:js-globals &env) :default `Throwable) t# (invoke-continuation ~e t#))))]
        (if (:js-globals &env)
          `(let [f# ~fn-form]
             (set! (.-partial_cps_async_expr f#) true)
